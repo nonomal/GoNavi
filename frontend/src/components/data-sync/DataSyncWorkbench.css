@@ -1,0 +1,7 @@
+/* DataSyncWorkbench.css：按区域拆分为 styles/ 下的分片，导入顺序即原层叠顺序，勿调换。 */
+@import './styles/data-sync-workbench-01-part1.css';
+@import './styles/data-sync-workbench-02-part2.css';
+@import './styles/data-sync-workbench-03-part3.css';
+@import './styles/data-sync-workbench-04-part4.css';
+@import './styles/data-sync-workbench-05-part5.css';
+@import './styles/data-sync-workbench-06-part6.css';

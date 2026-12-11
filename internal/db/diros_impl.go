@@ -1,11 +1,11 @@
-//go:build gonavi_full_drivers || gonavi_diros_driver
+//go:build gonavi_full_drivers || gonavi_doris_driver || gonavi_diros_driver
 
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
-	"net/url"
 	"strings"
 
 	"GoNavi-Wails/internal/connection"
@@ -25,6 +25,14 @@ type DirosDB struct {
 	MySQLDB
 }
 
+func (d *DirosDB) bindMetadataContext(ctx context.Context) {
+	BindMetadataContext(&d.MySQLDB, ctx)
+}
+
+func (d *DirosDB) clearMetadataContext() {
+	ClearMetadataContext(&d.MySQLDB)
+}
+
 func init() {
 	for _, name := range sql.Drivers() {
 		if name == dirosDriverName {
@@ -40,15 +48,8 @@ func applyDirosURI(config connection.ConnectionConfig) connection.ConnectionConf
 		return config
 	}
 
-	lowerURI := strings.ToLower(uriText)
-	if !strings.HasPrefix(lowerURI, "diros://") &&
-		!strings.HasPrefix(lowerURI, "doris://") &&
-		!strings.HasPrefix(lowerURI, "mysql://") {
-		return config
-	}
-
-	parsed, err := url.Parse(uriText)
-	if err != nil {
+	parsed, ok := parseMySQLCompatibleURI(uriText, "diros", "doris", "mysql")
+	if !ok {
 		return config
 	}
 
@@ -140,20 +141,14 @@ func (d *DirosDB) getDSN(config connection.ConnectionConfig) (string, error) {
 	address := normalizeMySQLAddress(config.Host, config.Port)
 
 	if config.UseSSH {
-		netName, err := ssh.RegisterSSHNetwork(config.SSH)
+		netName, err := d.registerSSHNetwork(config.SSH)
 		if err != nil {
 			return "", fmt.Errorf("创建 SSH 隧道失败：%w", err)
 		}
 		protocol = netName
 	}
 
-	timeout := getConnectTimeoutSeconds(config)
-	tlsMode := resolveMySQLTLSMode(config)
-
-	return fmt.Sprintf(
-		"%s:%s@%s(%s)/%s?charset=utf8mb4&parseTime=True&loc=Local&timeout=%ds&tls=%s&multiStatements=true",
-		config.User, config.Password, protocol, address, database, timeout, url.QueryEscape(tlsMode),
-	), nil
+	return buildMySQLCompatibleDSN(config, protocol, address, database)
 }
 
 func resolveDirosCredential(config connection.ConnectionConfig, addressIndex int) (string, string) {
@@ -181,6 +176,8 @@ func (d *DirosDB) Connect(config connection.ConnectionConfig) error {
 	}
 
 	var errorDetails []string
+	// 保留最后一次底层错误，让汇总错误仍可被 errors.Unwrap 展开。
+	var lastErr error
 	for index, address := range addresses {
 		candidateConfig := runConfig
 		host, port, ok := parseHostPortWithDefault(address, defaultDirosPort)
@@ -193,14 +190,20 @@ func (d *DirosDB) Connect(config connection.ConnectionConfig) error {
 
 		dsn, err := d.getDSN(candidateConfig)
 		if err != nil {
+			if _, requiresTrust := ssh.HostKeyTrustStatusFromError(err); requiresTrust {
+				return fmt.Errorf("Doris %s 创建 SSH 隧道失败: %w", address, err)
+			}
+			lastErr = err
 			errorDetails = append(errorDetails, fmt.Sprintf("%s 生成连接串失败: %v", address, err))
 			continue
 		}
 		db, err := sql.Open(dirosDriverName, dsn)
 		if err != nil {
+			lastErr = err
 			errorDetails = append(errorDetails, fmt.Sprintf("%s 打开失败: %v", address, err))
 			continue
 		}
+		configureSQLConnectionPool(db, "diros", candidateConfig)
 
 		timeout := getConnectTimeout(candidateConfig)
 		ctx, cancel := utils.ContextWithTimeout(timeout)
@@ -208,6 +211,7 @@ func (d *DirosDB) Connect(config connection.ConnectionConfig) error {
 		cancel()
 		if pingErr != nil {
 			_ = db.Close()
+			lastErr = pingErr
 			errorDetails = append(errorDetails, fmt.Sprintf("%s 验证失败: %v", address, pingErr))
 			continue
 		}
@@ -220,5 +224,5 @@ func (d *DirosDB) Connect(config connection.ConnectionConfig) error {
 	if len(errorDetails) == 0 {
 		return fmt.Errorf("连接建立后验证失败：未找到可用的 Doris 地址")
 	}
-	return fmt.Errorf("连接建立后验证失败：%s", strings.Join(errorDetails, "；"))
+	return newConnectAttemptError("连接建立后验证失败", errorDetails, lastErr)
 }

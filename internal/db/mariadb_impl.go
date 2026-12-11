@@ -6,7 +6,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"net/url"
 	"strings"
 	"time"
 
@@ -20,9 +19,12 @@ import (
 // MariaDB implements Database interface for MariaDB
 // MariaDB is MySQL-compatible, so we reuse the MySQL driver
 type MariaDB struct {
-	conn        *sql.DB
-	pingTimeout time.Duration
+	conn               *sql.DB
+	pingTimeout        time.Duration
+	batchWritesEnabled bool
 }
+
+var _ BatchApplierContext = (*MariaDB)(nil)
 
 func (m *MariaDB) getDSN(config connection.ConnectionConfig) (string, error) {
 	database := config.Database
@@ -37,31 +39,35 @@ func (m *MariaDB) getDSN(config connection.ConnectionConfig) (string, error) {
 		protocol = netName
 	}
 
-	timeout := getConnectTimeoutSeconds(config)
-	tlsMode := resolveMySQLTLSMode(config)
-
-	return fmt.Sprintf(
-		"%s:%s@%s(%s)/%s?charset=utf8mb4&parseTime=True&loc=Local&timeout=%ds&tls=%s&multiStatements=true",
-		config.User, config.Password, protocol, address, database, timeout, url.QueryEscape(tlsMode),
-	), nil
+	return buildMySQLCompatibleDSN(config, protocol, address, database)
 }
 
 func (m *MariaDB) Connect(config connection.ConnectionConfig) error {
-	dsn, err := m.getDSN(config)
+	m.batchWritesEnabled = false
+	runConfig := applyMySQLURI(config)
+	dsn, err := m.getDSN(runConfig)
 	if err != nil {
 		return err
 	}
 	db, err := sql.Open("mysql", dsn)
 	if err != nil {
-		return fmt.Errorf("打开数据库连接失败：%w", err)
+		return wrapDatabaseConnectionOpenError(err)
 	}
+	configureSQLConnectionPool(db, "mariadb", config)
 	m.conn = db
 	m.pingTimeout = getConnectTimeout(config)
 
 	if err := m.Ping(); err != nil {
-		return fmt.Errorf("连接建立后验证失败：%w", err)
+		_ = db.Close()
+		m.conn = nil
+		return wrapDatabaseConnectionVerifyError(err)
 	}
+	m.batchWritesEnabled = mysqlDSNSupportsBatchWrites(dsn)
 	return nil
+}
+
+func (m *MariaDB) SupportsBatchWrites() bool {
+	return m != nil && m.batchWritesEnabled
 }
 
 func (m *MariaDB) Close() error {
@@ -88,12 +94,12 @@ func (m *MariaDB) QueryMulti(query string) ([]connection.ResultSetData, error) {
 	if m.conn == nil {
 		return nil, fmt.Errorf("连接未打开")
 	}
-	rows, err := m.conn.Query(query)
+	rows, err := m.conn.QueryContext(metadataContextFor(m), query)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	return scanMultiRows(rows)
+	return scanMultiRowsForDialect(rows, "mariadb")
 }
 
 func (m *MariaDB) QueryMultiContext(ctx context.Context, query string) ([]connection.ResultSetData, error) {
@@ -105,7 +111,7 @@ func (m *MariaDB) QueryMultiContext(ctx context.Context, query string) ([]connec
 		return nil, err
 	}
 	defer rows.Close()
-	return scanMultiRows(rows)
+	return scanMultiRowsForDialectContext(ctx, rows, "mariadb")
 }
 
 func (m *MariaDB) QueryContext(ctx context.Context, query string) ([]map[string]interface{}, []string, error) {
@@ -119,7 +125,7 @@ func (m *MariaDB) QueryContext(ctx context.Context, query string) ([]map[string]
 	}
 	defer rows.Close()
 
-	return scanRows(rows)
+	return scanRowsForDialectContext(ctx, rows, "mariadb")
 }
 
 func (m *MariaDB) Query(query string) ([]map[string]interface{}, []string, error) {
@@ -127,12 +133,12 @@ func (m *MariaDB) Query(query string) ([]map[string]interface{}, []string, error
 		return nil, nil, fmt.Errorf("连接未打开")
 	}
 
-	rows, err := m.conn.Query(query)
+	rows, err := m.conn.QueryContext(metadataContextFor(m), query)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer rows.Close()
-	return scanRows(rows)
+	return scanRowsForDialect(rows, "mariadb")
 }
 
 func (m *MariaDB) ExecBatchContext(ctx context.Context, query string) (int64, error) {
@@ -144,6 +150,19 @@ func (m *MariaDB) ExecBatchContext(ctx context.Context, query string) (int64, er
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+func (m *MariaDB) OpenSessionExecer(ctx context.Context) (StatementExecer, error) {
+	if m.conn == nil {
+		return nil, fmt.Errorf("连接未打开")
+	}
+	conn, err := m.conn.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// 与 QueryContext 的扫描方言保持一致（mariadb_impl.go:119 用 "mariadb"），
+	// 否则 DATE 列在会话路径会退化成 RFC3339 时间戳，与网格直查结果不一致。
+	return NewSQLConnStatementExecerWithDialect(conn, "mariadb"), nil
 }
 
 func (m *MariaDB) ExecContext(ctx context.Context, query string) (int64, error) {
@@ -185,9 +204,12 @@ func (m *MariaDB) GetDatabases() ([]string, error) {
 }
 
 func (m *MariaDB) GetTables(dbName string) ([]string, error) {
-	query := "SHOW TABLES"
+	query := "SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME"
 	if dbName != "" {
-		query = fmt.Sprintf("SHOW TABLES FROM `%s`", dbName)
+		query = fmt.Sprintf(
+			"SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA = '%s' AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME",
+			strings.ReplaceAll(dbName, "'", "''"),
+		)
 	}
 
 	data, _, err := m.Query(query)
@@ -202,16 +224,11 @@ func (m *MariaDB) GetTables(dbName string) ([]string, error) {
 			break
 		}
 	}
-	return tables, nil
+	return resolveShardingSphereLogicalTables(tables, m.Query), nil
 }
 
 func (m *MariaDB) GetCreateStatement(dbName, tableName string) (string, error) {
-	query := fmt.Sprintf("SHOW CREATE TABLE `%s`.`%s`", dbName, tableName)
-	if dbName == "" {
-		query = fmt.Sprintf("SHOW CREATE TABLE `%s`", tableName)
-	}
-
-	data, _, err := m.Query(query)
+	data, _, err := m.Query(buildMySQLShowCreateTableQuery(dbName, tableName))
 	if err != nil {
 		return "", err
 	}
@@ -221,16 +238,11 @@ func (m *MariaDB) GetCreateStatement(dbName, tableName string) (string, error) {
 			return fmt.Sprintf("%v", val), nil
 		}
 	}
-	return "", fmt.Errorf("未找到建表语句")
+	return "", localizedDatabaseRuntimeError("db.backend.error.create_table_statement_not_found", nil)
 }
 
 func (m *MariaDB) GetColumns(dbName, tableName string) ([]connection.ColumnDefinition, error) {
-	query := fmt.Sprintf("SHOW FULL COLUMNS FROM `%s`.`%s`", dbName, tableName)
-	if dbName == "" {
-		query = fmt.Sprintf("SHOW FULL COLUMNS FROM `%s`", tableName)
-	}
-
-	data, _, err := m.Query(query)
+	data, _, err := m.Query(buildMySQLShowFullColumnsQuery(dbName, tableName))
 	if err != nil {
 		return nil, err
 	}
@@ -257,12 +269,7 @@ func (m *MariaDB) GetColumns(dbName, tableName string) ([]connection.ColumnDefin
 }
 
 func (m *MariaDB) GetIndexes(dbName, tableName string) ([]connection.IndexDefinition, error) {
-	query := fmt.Sprintf("SHOW INDEX FROM `%s`.`%s`", dbName, tableName)
-	if dbName == "" {
-		query = fmt.Sprintf("SHOW INDEX FROM `%s`", tableName)
-	}
-
-	data, _, err := m.Query(query)
+	data, _, err := m.Query(buildMySQLShowIndexQuery(dbName, tableName))
 	if err != nil {
 		return nil, err
 	}
@@ -310,11 +317,8 @@ func (m *MariaDB) GetIndexes(dbName, tableName string) ([]connection.IndexDefini
 }
 
 func (m *MariaDB) GetForeignKeys(dbName, tableName string) ([]connection.ForeignKeyDefinition, error) {
-	query := fmt.Sprintf(`SELECT CONSTRAINT_NAME, COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME
-              FROM information_schema.KEY_COLUMN_USAGE
-              WHERE TABLE_SCHEMA = '%s' AND TABLE_NAME = '%s' AND REFERENCED_TABLE_NAME IS NOT NULL`, dbName, tableName)
-
-	data, _, err := m.Query(query)
+	schema, table := mysqlMetadataTableParts(dbName, tableName)
+	data, _, err := queryMetadataRowsWithArgs(m.conn, metadataContextFor(m), "mariadb", buildMySQLForeignKeysQuery(), schema, table)
 	if err != nil {
 		return nil, err
 	}
@@ -334,8 +338,8 @@ func (m *MariaDB) GetForeignKeys(dbName, tableName string) ([]connection.Foreign
 }
 
 func (m *MariaDB) GetTriggers(dbName, tableName string) ([]connection.TriggerDefinition, error) {
-	query := fmt.Sprintf("SHOW TRIGGERS FROM `%s` WHERE `Table` = '%s'", dbName, tableName)
-	data, _, err := m.Query(query)
+	schema, table := mysqlMetadataTableParts(dbName, tableName)
+	data, _, err := queryMetadataRowsWithArgs(m.conn, metadataContextFor(m), "mariadb", buildMySQLShowTriggersQuery(schema), table)
 	if err != nil {
 		return nil, err
 	}
@@ -354,15 +358,20 @@ func (m *MariaDB) GetTriggers(dbName, tableName string) ([]connection.TriggerDef
 }
 
 func (m *MariaDB) ApplyChanges(tableName string, changes connection.ChangeSet) error {
+	return m.ApplyChangesContext(context.Background(), tableName, changes)
+}
+
+func (m *MariaDB) ApplyChangesContext(ctx context.Context, tableName string, changes connection.ChangeSet) (err error) {
 	if m.conn == nil {
 		return fmt.Errorf("连接未打开")
 	}
 
-	tx, err := m.conn.Begin()
+	tx, err := m.conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	transactionCommitted := false
+	defer func() { rollbackUnfinishedWriteTransaction(tx, transactionCommitted, &err) }()
 
 	// 1. Deletes
 	for _, pk := range changes.Deletes {
@@ -376,8 +385,15 @@ func (m *MariaDB) ApplyChanges(tableName string, changes connection.ChangeSet) e
 			continue
 		}
 		query := fmt.Sprintf("DELETE FROM `%s` WHERE %s", tableName, strings.Join(wheres, " AND "))
-		if _, err := tx.Exec(query, args...); err != nil {
-			return fmt.Errorf("删除失败：%v", err)
+		res, err := tx.ExecContext(ctx, query, args...)
+		if err != nil {
+			return markWriteOutcomeUnknownIfAmbiguous(ctx, fmt.Errorf("删除失败：%w", err))
+		}
+		// 与 mysql_impl.go:1259 一致：本函数是 MySQL 版的拷贝，但漏掉了影响行数校验。
+		// 缺少该校验时，无主键表上一次单元格编辑可能静默改写多行；
+		// 或 WHERE 命中 0 行（他人已改该行）仍提交空事务并提示成功，造成静默丢失更新。
+		if err := requireSingleRowAffected(res, rowMutationActionDelete); err != nil {
+			return err
 		}
 	}
 
@@ -406,41 +422,56 @@ func (m *MariaDB) ApplyChanges(tableName string, changes connection.ChangeSet) e
 		}
 
 		query := fmt.Sprintf("UPDATE `%s` SET %s WHERE %s", tableName, strings.Join(sets, ", "), strings.Join(wheres, " AND "))
-		if _, err := tx.Exec(query, args...); err != nil {
-			return fmt.Errorf("更新失败：%v", err)
+		res, err := tx.ExecContext(ctx, query, args...)
+		if err != nil {
+			return markWriteOutcomeUnknownIfAmbiguous(ctx, fmt.Errorf("更新失败：%w", err))
+		}
+		// 与 mysql_impl.go:1293 一致，避免一次编辑静默改写多行或 0 行命中仍提示成功。
+		if err := requireSingleRowAffected(res, rowMutationActionUpdate); err != nil {
+			return err
 		}
 	}
 
-	// 3. Inserts
-	for _, row := range changes.Inserts {
-		var cols []string
-		var placeholders []string
-		var args []interface{}
-
-		for k, v := range row {
-			cols = append(cols, fmt.Sprintf("`%s`", k))
-			placeholders = append(placeholders, "?")
-			args = append(args, normalizeMySQLComplexValue(normalizeMySQLDateTimeValue(v)))
+	var unknownWriteErr error
+	if err := execParameterizedInsertBatches(parameterizedInsertConfig{
+		Table: fmt.Sprintf("`%s`", escapeMySQLBacktickIdent(tableName)),
+		Rows:  changes.Inserts,
+		QuoteColumn: func(column string) string {
+			return fmt.Sprintf("`%s`", escapeMySQLBacktickIdent(column))
+		},
+		Placeholder: func(int) string { return "?" },
+		Value: func(_ string, value interface{}) (interface{}, bool) {
+			return normalizeMySQLComplexValue(normalizeMySQLDateTimeValue(value)), false
+		},
+		Exec: func(query string, args ...interface{}) (sql.Result, error) {
+			result, err := tx.ExecContext(ctx, query, args...)
+			err = markWriteOutcomeUnknownIfAmbiguous(ctx, err)
+			if IsWriteOutcomeUnknown(err) {
+				unknownWriteErr = err
+			}
+			return result, err
+		},
+		MaxRows: defaultMySQLInsertBatchSize,
+		MaxArgs: maxMySQLInsertBatchArgs,
+	}); err != nil {
+		if unknownWriteErr != nil {
+			return fmt.Errorf("%s: %w", err.Error(), unknownWriteErr)
 		}
-
-		if len(cols) == 0 {
-			continue
-		}
-
-		query := fmt.Sprintf("INSERT INTO `%s` (%s) VALUES (%s)", tableName, strings.Join(cols, ", "), strings.Join(placeholders, ", "))
-		if _, err := tx.Exec(query, args...); err != nil {
-			return fmt.Errorf("插入失败：%v", err)
-		}
+		return err
 	}
 
-	return tx.Commit()
+	if err := commitWriteTransaction(tx); err != nil {
+		return err
+	}
+	transactionCommitted = true
+	return nil
 }
 
 func (m *MariaDB) GetAllColumns(dbName string) ([]connection.ColumnDefinitionWithTable, error) {
-	query := fmt.Sprintf("SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = '%s'", dbName)
 	if dbName == "" {
-		return nil, fmt.Errorf("获取全部列信息需要指定数据库名称")
+		return nil, localizedDatabaseRuntimeError("db.backend.error.database_name_required", nil)
 	}
+	query := fmt.Sprintf("SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, COLUMN_COMMENT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = '%s'", strings.ReplaceAll(dbName, "'", "''"))
 
 	data, _, err := m.Query(query)
 	if err != nil {
@@ -453,6 +484,7 @@ func (m *MariaDB) GetAllColumns(dbName string) ([]connection.ColumnDefinitionWit
 			TableName: fmt.Sprintf("%v", row["TABLE_NAME"]),
 			Name:      fmt.Sprintf("%v", row["COLUMN_NAME"]),
 			Type:      fmt.Sprintf("%v", row["COLUMN_TYPE"]),
+			Comment:   fmt.Sprintf("%v", row["COLUMN_COMMENT"]),
 		}
 		cols = append(cols, col)
 	}

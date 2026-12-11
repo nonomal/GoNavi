@@ -1,3 +1,16 @@
+import { buildHivePageSQL } from './hivePagination';
+import { buildOffsetLimitSelectSQL, buildRegistryPaginatedSelectSQL, resolveRegistryQuoting, usesRegistryFlatObjectNames } from './dataSourceRegistry/sqlBehavior';
+import { splitQualifiedNameSegments, stripIdentifierQuotes } from './qualifiedName';
+import { isElasticsearchFamilyType } from './elasticsearchFamily';
+import { buildInterSystemsPaginatedSelectSQL, isInterSystemsDialect } from './intersystemsSql';
+import { quoteInterSystemsIdent } from './intersystemsIdentifiers';
+
+export type FilterValueSelection = {
+  values: string[];
+  includeNull?: boolean;
+  includeEmpty?: boolean;
+};
+
 export type FilterCondition = {
   id?: number;
   enabled?: boolean;
@@ -6,19 +19,10 @@ export type FilterCondition = {
   op?: string;
   value?: string;
   value2?: string;
+  valueSelection?: FilterValueSelection;
 };
 
-const normalizeIdentPart = (ident: string) => {
-  let raw = (ident || '').trim();
-  if (!raw) return raw;
-  const first = raw[0];
-  const last = raw[raw.length - 1];
-  if ((first === '"' && last === '"') || (first === '`' && last === '`')) {
-    raw = raw.slice(1, -1).trim();
-  }
-  raw = raw.replace(/["`]/g, '').trim();
-  return raw;
-};
+const normalizeIdentPart = (ident: string) => stripIdentifierQuotes(ident);
 
 // 检查标识符是否需要引号（包含特殊字符或是保留字）
 const needsQuote = (ident: string): boolean => {
@@ -36,13 +40,21 @@ export const quoteIdentPart = (dbType: string, ident: string) => {
   const raw = normalizeIdentPart(ident);
   if (!raw) return raw;
   const dbTypeLower = (dbType || '').toLowerCase();
+  const registryQuoting = resolveRegistryQuoting(dbTypeLower);
 
-  if (dbTypeLower === 'mysql' || dbTypeLower === 'mariadb' || dbTypeLower === 'diros' || dbTypeLower === 'sphinx' || dbTypeLower === 'tdengine' || dbTypeLower === 'clickhouse') {
+  if (registryQuoting === 'backtick' || dbTypeLower === 'mysql' || dbTypeLower === 'goldendb' || dbTypeLower === 'mariadb' || dbTypeLower === 'oceanbase' || dbTypeLower === 'diros' || dbTypeLower === 'starrocks' || dbTypeLower === 'sphinx' || dbTypeLower === 'tdengine' || dbTypeLower === 'iotdb' || dbTypeLower === 'clickhouse') {
     return `\`${raw.replace(/`/g, '``')}\``;
   }
 
+  // IRIS/Caché 的双引号只在服务端开启 DelimitedIds 时才是标识符定界符，关闭时被当成
+  // 字符串字面量（`FROM "BDA_Store"` 报 LITERAL ('BDA_Store') found）。裸名在两种配置下
+  // 都能解析且大小写不敏感，因此与 PostgreSQL 不同：只有无法裸写的名字才加引号。
+  if (isInterSystemsDialect(dbTypeLower)) {
+    return quoteInterSystemsIdent(raw);
+  }
+
   // 对于 KingBase/PostgreSQL，只在必要时加引号
-  if (dbTypeLower === 'kingbase' || dbTypeLower === 'postgres') {
+  if (registryQuoting === 'pg' || dbTypeLower === 'kingbase' || dbTypeLower === 'postgres' || dbTypeLower === 'opengauss' || dbTypeLower === 'gaussdb') {
     if (needsQuote(raw)) {
       return `"${raw.replace(/"/g, '""')}"`;
     }
@@ -51,7 +63,7 @@ export const quoteIdentPart = (dbType: string, ident: string) => {
   }
 
   // SQL Server 使用 [bracket] 标识符
-  if (dbTypeLower === 'sqlserver' || dbTypeLower === 'mssql') {
+  if (registryQuoting === 'bracket' || dbTypeLower === 'sqlserver' || dbTypeLower === 'mssql') {
     return `[${raw.replace(/]/g, ']]')}]`;
   }
 
@@ -62,9 +74,20 @@ export const quoteIdentPart = (dbType: string, ident: string) => {
 export const quoteQualifiedIdent = (dbType: string, ident: string) => {
   const raw = (ident || '').trim();
   if (!raw) return raw;
-  const parts = raw.split('.').map(normalizeIdentPart).filter(Boolean);
-  if (parts.length <= 1) return quoteIdentPart(dbType, raw);
-  return parts.map(p => quoteIdentPart(dbType, p)).join('.');
+  const normalizedType = (dbType || '').trim().toLowerCase();
+  if (['rocketmq', 'mqtt', 'kafka', 'rabbitmq', 'pulsar'].includes(normalizedType) || usesRegistryFlatObjectNames(normalizedType)) {
+    return quoteIdentPart(dbType, raw);
+  }
+  const parts = splitQualifiedNameSegments(raw).filter(Boolean);
+  if (parts.length === 0) return quoteIdentPart(dbType, raw);
+  // IoTDB Tree SQL reserves the root node as a path keyword. Quoting it makes
+  // an otherwise valid device query fail during parsing, while child nodes can
+  // still be quoted to preserve special characters and reserved words.
+  if (normalizedType === 'iotdb' && normalizeIdentPart(parts[0]).toLowerCase() === 'root') {
+    return ['root', ...parts.slice(1).map((part) => quoteIdentPart(dbType, part))].join('.');
+  }
+  if (parts.length === 1 && parts[0] === normalizeIdentPart(raw)) return quoteIdentPart(dbType, raw);
+  return parts.map((part) => quoteIdentPart(dbType, part)).join('.');
 };
 
 export const escapeLiteral = (val: string) => (val || '').replace(/'/g, "''");
@@ -128,6 +151,7 @@ export const buildOrderBySQL = (
   fallbackColumns: string[] = [],
 ) => {
   const dbTypeLower = String(dbType || '').trim().toLowerCase();
+  const isElasticsearch = isElasticsearchFamilyType(dbTypeLower);
   const items = normalizeSortInfoItems(sortInfo);
   const seen = new Set<string>();
   const sortParts: string[] = [];
@@ -137,6 +161,9 @@ export const buildOrderBySQL = (
     const sortColumn = normalizeIdentPart(String(item?.columnKey || ''));
     const sortOrder = String(item?.order || '');
     const direction = sortOrder === 'ascend' ? 'ASC' : sortOrder === 'descend' ? 'DESC' : '';
+    // Elasticsearch reserves _id for document lookup and disables its fielddata by default.
+    // Ignore stale or user-selected _id sort state instead of issuing a request that ES rejects.
+    if (isElasticsearch && sortColumn.toLowerCase() === '_id') continue;
     if (sortColumn && direction) {
       const key = sortColumn.toLowerCase();
       if (!seen.has(key)) {
@@ -150,10 +177,11 @@ export const buildOrderBySQL = (
     return ` ORDER BY ${sortParts.join(', ')}`;
   }
 
-  // MySQL/MariaDB 大表在无显式排序需求时强制 ORDER BY（即使按主键）可能触发 filesort，
-  // 导致 `Error 1038 (HY001): Out of sort memory`。
+  // 部分数据源在无显式排序需求时强制 ORDER BY（即使按主键）会显著放大大表预览成本：
+  // MySQL/MariaDB 可能触发 filesort 和 sort memory 错误，DuckDB 大文件可能被排序拖到连接超时；
+  // Elasticsearch 的文档定位列 _id 默认禁止 fielddata，按它排序会让普通索引预览直接返回 HTTP 400。
   // 因此仅在用户主动点击排序时下发 ORDER BY，默认分页查询不加兜底排序。
-  if (dbTypeLower === 'mysql' || dbTypeLower === 'mariadb' || dbTypeLower === 'diros') {
+  if (dbTypeLower === 'mysql' || dbTypeLower === 'goldendb' || dbTypeLower === 'mariadb' || dbTypeLower === 'oceanbase' || dbTypeLower === 'diros' || dbTypeLower === 'starrocks' || dbTypeLower === 'duckdb' || isElasticsearch) {
     return '';
   }
 
@@ -174,12 +202,149 @@ export const buildOrderBySQL = (
   return '';
 };
 
+const splitOrderByParts = (body: string): string[] => {
+  const text = String(body || '');
+  const parts: string[] = [];
+  let start = 0;
+  let parenDepth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inBracket = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const next = i + 1 < text.length ? text[i + 1] : '';
+
+    if (inSingle) {
+      if (ch === "'" && next === "'") {
+        i++;
+      } else if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"' && next === '"') {
+        i++;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (inBracket) {
+      if (ch === ']' && next === ']') {
+        i++;
+      } else if (ch === ']') {
+        inBracket = false;
+      }
+      continue;
+    }
+
+    if (ch === "'") {
+      inSingle = true;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      continue;
+    }
+    if (ch === '[') {
+      inBracket = true;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth++;
+      continue;
+    }
+    if (ch === ')') {
+      if (parenDepth > 0) parenDepth--;
+      continue;
+    }
+    if (ch === ',' && parenDepth === 0) {
+      const part = text.slice(start, i).trim();
+      if (part) parts.push(part);
+      start = i + 1;
+    }
+  }
+
+  const tail = text.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+};
+
+export const reverseOrderBySQL = (orderBySQL: string): string => {
+  const raw = String(orderBySQL || '').trim();
+  if (!raw) return '';
+  const body = raw.replace(/^order\s+by\s+/i, '').trim();
+  if (!body) return '';
+
+  const parts = splitOrderByParts(body)
+    .map((part) => {
+      if (/\s+asc$/i.test(part)) return part.replace(/\s+asc$/i, ' DESC');
+      if (/\s+desc$/i.test(part)) return part.replace(/\s+desc$/i, ' ASC');
+      return `${part} DESC`;
+    })
+    .filter(Boolean);
+  if (parts.length === 0) return '';
+  return ` ORDER BY ${parts.join(', ')}`;
+};
+
+const addSqlServerTopLimit = (sql: string, limit: number): string => {
+  const text = String(sql || '').trim();
+  if (!text) return text;
+  if (/^\s*select\s+(?:distinct\s+)?top\b/i.test(text)) {
+    return text;
+  }
+  return text.replace(
+    /^(\s*select\b)(\s+distinct\b)?/i,
+    (_match, selectKeyword: string, distinctKeyword = '') => `${selectKeyword}${distinctKeyword} TOP ${limit}`,
+  );
+};
+
+export const splitTrailingIsolationClause = (sql: string): { main: string; tail: string } => {
+  const text = String(sql || '').trim();
+  const match = text.match(/^(.*?)(\s+WITH\s+(?:UR|CS|RS|RR))\s*$/is);
+  if (!match) return { main: text, tail: '' };
+  const clauseStart = match[1].length;
+  const currentLine = text.slice(text.lastIndexOf('\n', clauseStart - 1) + 1, clauseStart);
+  if (/(?:--|#)[^\r\n]*$/u.test(currentLine)) return { main: text, tail: '' };
+  return {
+    main: match[1].trimEnd(),
+    tail: match[2],
+  };
+};
+
+const buildSqlServerPaginatedSelectSQL = (
+  base: string,
+  orderBy: string,
+  limit: number,
+  offset: number,
+): string => {
+  if (offset <= 0) {
+    return `${addSqlServerTopLimit(base, limit)}${orderBy}`;
+  }
+
+  const effectiveOrderBy = orderBy.trim();
+  if (effectiveOrderBy) {
+    const reverseOrderBy = reverseOrderBySQL(effectiveOrderBy);
+    if (reverseOrderBy) {
+      const upperBound = offset + limit;
+      return `SELECT * FROM (SELECT TOP ${limit} * FROM (SELECT TOP ${upperBound} * FROM (${base}) AS [__gonavi_page_base__] ${effectiveOrderBy}) AS [__gonavi_page_window__] ${reverseOrderBy}) AS [__gonavi_page_slice__] ${effectiveOrderBy}`;
+    }
+  }
+
+  const rowNumberOrderBy = effectiveOrderBy || 'ORDER BY (SELECT NULL)';
+  const upperBound = offset + limit;
+  return `SELECT * FROM (SELECT [__gonavi_page__].*, ROW_NUMBER() OVER (${rowNumberOrderBy}) AS [__gonavi_rn__] FROM (${base}) AS [__gonavi_page__]) AS [__gonavi_page_result__] WHERE [__gonavi_rn__] > ${offset} AND [__gonavi_rn__] <= ${upperBound} ORDER BY [__gonavi_rn__]`;
+};
+
 export const buildPaginatedSelectSQL = (
   dbType: string,
   baseSql: string,
   orderBySQL: string,
   limit: number,
   offset: number,
+  columns?: readonly string[],
 ) => {
   const normalizedType = String(dbType || '').trim().toLowerCase();
   const safeLimit = Math.max(0, Math.floor(Number(limit) || 0));
@@ -190,6 +355,12 @@ export const buildPaginatedSelectSQL = (
   if (!base || safeLimit <= 0) {
     return `${base}${orderBy}`;
   }
+  if (normalizedType === 'hive') return buildHivePageSQL(base, orderBy, safeLimit, safeOffset, columns);
+  if (isInterSystemsDialect(normalizedType)) {
+    return buildInterSystemsPaginatedSelectSQL(base, orderBy, safeLimit, safeOffset);
+  }
+  const registrySql = buildRegistryPaginatedSelectSQL(normalizedType, base, orderBy, safeLimit, safeOffset);
+  if (registrySql !== undefined) return registrySql;
 
   switch (normalizedType) {
     case 'oracle': {
@@ -200,11 +371,22 @@ export const buildPaginatedSelectSQL = (
       }
       return `SELECT * FROM (SELECT "__gonavi_page__".*, ROWNUM "__gonavi_rn__" FROM (${orderedSql}) "__gonavi_page__" WHERE ROWNUM <= ${upperBound}) WHERE "__gonavi_rn__" > ${safeOffset}`;
     }
+    case 'dameng': {
+      // WITH UR/CS/RS/RR is a terminal isolation clause in Dameng DB2
+      // compatibility mode. Keep it after native LIMIT/OFFSET; appending the
+      // limit after WITH UR is rejected. Native pagination also avoids
+      // wrapping JOIN results whose duplicate column names are ambiguous in a
+      // derived table.
+      const statement = splitTrailingIsolationClause(base);
+      return `${statement.main}${orderBy} LIMIT ${safeLimit} OFFSET ${safeOffset}${statement.tail}`;
+    }
     case 'sqlserver':
     case 'mssql': {
-      const effectiveOrderBy = orderBy.trim() ? orderBy : ' ORDER BY (SELECT NULL)';
-      return `${base}${effectiveOrderBy} OFFSET ${safeOffset} ROWS FETCH NEXT ${safeLimit} ROWS ONLY`;
+      return buildSqlServerPaginatedSelectSQL(base, orderBy, safeLimit, safeOffset);
     }
+    case 'trino':
+      // 查询结果翻页按方言拼装，借用 Trino 方言的 Presto 也走这里。
+      return buildOffsetLimitSelectSQL(base, orderBy, safeLimit, safeOffset);
     default:
       return `${base}${orderBy} LIMIT ${safeLimit} OFFSET ${safeOffset}`;
   }
@@ -250,6 +432,19 @@ export const buildWhereSQL = (dbType: string, conditions: FilterCondition[]) => 
     if (!column) return;
 
     const col = quoteIdentPart(dbType, column);
+    const valueSelection = cond?.valueSelection;
+    if (valueSelection) {
+      const selectedValues = Array.from(new Set((valueSelection.values || []).map((item) => String(item))));
+      const selectionParts: string[] = [];
+      if (selectedValues.length > 0) {
+        selectionParts.push(`${col} IN (${selectedValues.map((item) => `'${escapeLiteral(item)}'`).join(', ')})`);
+      }
+      if (valueSelection.includeNull) selectionParts.push(`${col} IS NULL`);
+      if (valueSelection.includeEmpty) selectionParts.push(`${col} = ''`);
+      if (selectionParts.length === 0) return;
+      appendWherePart(selectionParts.length === 1 ? selectionParts[0] : `(${selectionParts.join(' OR ')})`);
+      return;
+    }
 
     switch (op) {
       case 'IS_NULL':

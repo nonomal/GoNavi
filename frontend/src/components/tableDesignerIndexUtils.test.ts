@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
+import { buildIndexCreateSqlPreview } from './tableDesignerIndexSql';
 import {
   hasIndexFormChanged,
   normalizeIndexFormFromRow,
+  resolveIndexMetadataResponse,
   shouldRestoreOriginalIndex,
   toggleIndexSelection,
   type IndexDisplaySnapshot,
@@ -25,6 +27,33 @@ describe('tableDesignerIndexUtils', () => {
       kind: 'UNIQUE',
       indexType: 'BTREE',
     });
+  });
+
+  it('preserves SQL Server existing index metadata for create preview reuse', () => {
+    const row: IndexDisplaySnapshot = {
+      key: 'IX_Users_Email',
+      name: 'IX_Users_Email',
+      indexType: 'nonclustered',
+      nonUnique: 0,
+      columnNames: ['email'],
+    };
+
+    const form = normalizeIndexFormFromRow(row, ['NORMAL', 'UNIQUE']);
+    expect(form).toEqual({
+      name: 'IX_Users_Email',
+      columnNames: ['email'],
+      kind: 'UNIQUE',
+      indexType: 'NONCLUSTERED',
+    });
+
+    expect(buildIndexCreateSqlPreview({
+      dbType: 'sqlserver',
+      tableRef: '[dbo].[Users]',
+      name: form.name,
+      columnNames: form.columnNames,
+      kind: form.kind,
+      indexType: form.indexType,
+    }).sql).toBe('CREATE UNIQUE NONCLUSTERED INDEX [IX_Users_Email] ON [dbo].[Users] ([email]);');
   });
 
   it('detects no-op index edits as unchanged', () => {
@@ -87,9 +116,31 @@ describe('tableDesignerIndexUtils', () => {
     expect(selected).toEqual([]);
   });
 
+  it('keeps index metadata failures distinguishable from a successful empty list', () => {
+    expect(resolveIndexMetadataResponse({
+      success: false,
+      data: null,
+      message: 'invalid column name OWNER',
+    })).toEqual({
+      indexes: [],
+      errorDetail: 'invalid column name OWNER',
+    });
+
+    expect(resolveIndexMetadataResponse({
+      success: true,
+      data: [],
+      message: '',
+    })).toEqual({
+      indexes: [],
+      errorDetail: null,
+    });
+  });
+
   it('only restores original index when create step fails after drop step', () => {
     expect(shouldRestoreOriginalIndex({ failedStatementIndex: 1 })).toBe(true);
     expect(shouldRestoreOriginalIndex({ failedStatementIndex: 0 })).toBe(false);
     expect(shouldRestoreOriginalIndex({})).toBe(false);
+    expect(shouldRestoreOriginalIndex({ failedStatementIndex: 1, outcomeUnknown: true })).toBe(false);
+    expect(shouldRestoreOriginalIndex({ failedStatementIndex: 1, cancellationState: 'unsupported' })).toBe(false);
   });
 });

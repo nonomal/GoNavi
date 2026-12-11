@@ -5,9 +5,11 @@ package db
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"net"
-	"regexp"
+	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -17,13 +19,48 @@ import (
 	"GoNavi-Wails/internal/ssh"
 	"GoNavi-Wails/internal/utils"
 
-	_ "gitea.com/kingbase/gokb" // Registers "kingbase" driver
+	gokb "gitea.com/kingbase/gokb" // Registers "kingbase" driver
 )
 
 type KingbaseDB struct {
-	conn        *sql.DB
-	pingTimeout time.Duration
-	forwarder   *ssh.LocalForwarder // Store SSH tunnel forwarder
+	conn               *sql.DB
+	pingTimeout        time.Duration
+	forwarder          *ssh.LocalForwarder // Store SSH tunnel forwarder
+	metadataQueryState *pgMetadataQueryState
+}
+
+type kingbaseSessionExecer struct {
+	*sqlConnStatementExecer
+}
+
+var _ QueryMessageExecer = (*KingbaseDB)(nil)
+var _ StatementQueryMessageExecer = (*kingbaseSessionExecer)(nil)
+var _ DatabaseForeignKeyProvider = (*KingbaseDB)(nil)
+
+var openKingbaseDB = sql.Open
+
+// kingbaseDatabaseFromURI extracts the PostgreSQL-compatible database path
+// from a Kingbase URI. Explicit config.Database and query parameters have
+// higher priority and are applied by the caller.
+func kingbaseDatabaseFromURI(raw string) string {
+	parsed, ok := parseConnectionURI(raw, "kingbase", "postgres", "postgresql")
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(strings.TrimPrefix(parsed.Path, "/"))
+}
+
+func firstConnectionParamValue(params url.Values, keys ...string) string {
+	for _, key := range keys {
+		if values := params[key]; len(values) > 0 {
+			return values[len(values)-1]
+		}
+	}
+	return ""
+}
+
+func kingbaseConfigHasExplicitSearchPath(config connection.ConnectionConfig) bool {
+	return kingbaseConfiguredSearchPath(config) != ""
 }
 
 func quoteConnValue(v string) string {
@@ -62,31 +99,71 @@ func (k *KingbaseDB) getDSN(config connection.ConnectionConfig) string {
 	// Kingbase DSN usually similar to Postgres:
 	// host=localhost port=54321 user=system password=... dbname=TEST sslmode=disable
 
-	address := config.Host
-	port := config.Port
+	params := url.Values{}
+	params.Set("host", config.Host)
+	params.Set("port", strconv.Itoa(config.Port))
+	params.Set("user", config.User)
+	params.Set("password", config.Password)
+	dbname := strings.TrimSpace(config.Database)
+	if dbname == "" {
+		dbname = kingbaseDatabaseFromURI(config.URI)
+	}
+	if dbname == "" {
+		dbname = "test"
+	}
+	params.Set("dbname", dbname)
+	params.Set("sslmode", resolvePostgresSSLMode(config))
+	applyPostgresSSLPathParams(params, config)
+	params.Set("connect_timeout", strconv.Itoa(getConnectTimeoutSeconds(config)))
+	mergeConnectionParamsFromConfigWithAllowlist(params, config, kingbaseConnectionParamNames, "kingbase", "postgres", "postgresql")
+	if strings.TrimSpace(params.Get("dbname")) == "" {
+		params.Set("dbname", dbname)
+	}
 
-	// Construct DSN
-	dsn := fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s sslmode=%s connect_timeout=%d",
-		quoteConnValue(address),
-		port,
-		quoteConnValue(config.User),
-		quoteConnValue(config.Password),
-		quoteConnValue(config.Database),
-		quoteConnValue(resolvePostgresSSLMode(config)),
-		getConnectTimeoutSeconds(config),
-	)
+	preferred := []string{"host", "port", "user", "password", "dbname", "sslmode", "sslrootcert", "sslcert", "sslkey", "connect_timeout"}
+	seen := make(map[string]struct{}, len(params))
+	parts := make([]string, 0, len(params))
+	for _, key := range preferred {
+		if values, ok := params[key]; ok && len(values) > 0 {
+			parts = append(parts, fmt.Sprintf("%s=%s", key, quoteConnValue(values[len(values)-1])))
+			seen[key] = struct{}{}
+		}
+	}
+	extraKeys := make([]string, 0, len(params))
+	for key := range params {
+		if _, ok := seen[key]; ok || !isSafeConnectionParamKey(key) {
+			continue
+		}
+		extraKeys = append(extraKeys, key)
+	}
+	sort.Strings(extraKeys)
+	for _, key := range extraKeys {
+		values := params[key]
+		if len(values) == 0 {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s=%s", key, quoteConnValue(values[len(values)-1])))
+	}
 
-	return dsn
+	return strings.Join(parts, " ")
 }
 
-func (k *KingbaseDB) Connect(config connection.ConnectionConfig) error {
+func (k *KingbaseDB) Connect(config connection.ConnectionConfig) (err error) {
+	_ = k.Close()
+	defer func() {
+		if err != nil {
+			_ = k.Close()
+		}
+	}()
+	k.metadataQueryState = &pgMetadataQueryState{}
+
 	runConfig := config
 
 	if config.UseSSH {
 		// Create SSH tunnel with local port forwarding
 		logger.Infof("人大金仓使用 SSH 连接：地址=%s:%d 用户=%s", config.Host, config.Port, config.User)
 
-		forwarder, err := ssh.GetOrCreateLocalForwarder(config.SSH, config.Host, config.Port)
+		forwarder, err := ssh.AcquireLocalForwarder(config.SSH, config.Host, config.Port)
 		if err != nil {
 			return fmt.Errorf("创建 SSH 隧道失败：%w", err)
 		}
@@ -113,88 +190,114 @@ func (k *KingbaseDB) Connect(config connection.ConnectionConfig) error {
 		logger.Infof("人大金仓通过本地端口转发连接：%s -> %s:%d", forwarder.LocalAddr, config.Host, config.Port)
 	}
 
+	usingMaintenanceFallback := resolveKingbaseExplicitDatabase(runConfig) == ""
 	attempts := []connection.ConnectionConfig{runConfig}
 	if shouldTrySSLPreferredFallback(runConfig) {
 		attempts = append(attempts, withSSLDisabled(runConfig))
 	}
 
 	var failures []string
-	for idx, attempt := range attempts {
-		dsn := k.getDSN(attempt)
-		db, err := sql.Open("kingbase", dsn)
-		if err != nil {
-			failures = append(failures, fmt.Sprintf("第%d次连接打开失败: %v", idx+1, err))
-			continue
-		}
-		k.conn = db
-		k.pingTimeout = getConnectTimeout(attempt)
-		if err := k.Ping(); err != nil {
-			_ = db.Close()
-			k.conn = nil
-			failures = append(failures, fmt.Sprintf("第%d次连接验证失败: %v", idx+1, err))
-			continue
-		}
-		if idx > 0 {
-			logger.Warnf("人大金仓 SSL 优先连接失败，已回退至明文连接")
+	// 保留最后一次底层错误，让汇总错误仍可被 errors.Unwrap 展开。
+	var lastErr error
+	for sslIndex, sslConfig := range attempts {
+		sslLabel := "SSL"
+		if sslIndex > 0 {
+			sslLabel = "明文回退"
 		}
 
-		// 获取 schema 列表以重构带有 search_path 的连接池
-		searchPathStr := k.getSearchPathStr()
-		if searchPathStr != "" {
-			// 将 search_path 参数拼入 DSN
-			finalDSN := dsn + " search_path=" + quoteConnValue(searchPathStr)
-			if finalDB, err := sql.Open("kingbase", finalDSN); err == nil {
-				k.pingTimeout = getConnectTimeout(attempt)
-				finalDB.SetConnMaxLifetime(5 * time.Minute)
+		for _, dbName := range resolveKingbaseConnectDatabases(sslConfig) {
+			attempt := sslConfig
+			attempt.Database = dbName
+			dsn := k.getDSN(attempt)
+			db, err := openKingbaseDB("kingbase", dsn)
+			if err != nil {
+				lastErr = err
+				failures = append(failures, fmt.Sprintf("%s 数据库=%s 打开连接失败: %v", sslLabel, dbName, err))
+				continue
+			}
+			configureSQLConnectionPool(db, "kingbase", attempt)
+			k.conn = db
+			k.pingTimeout = getConnectTimeout(attempt)
+			if err := k.Ping(); err != nil {
+				_ = db.Close()
+				k.conn = nil
+				lastErr = err
+				failures = append(failures, fmt.Sprintf("%s 数据库=%s 验证失败: %v", sslLabel, dbName, err))
+				continue
+			}
+			if sslIndex > 0 {
+				logger.Warnf("人大金仓 SSL 优先连接失败，已回退至明文连接")
+			}
+			if strings.TrimSpace(config.Database) == "" {
+				logger.Infof("人大金仓自动选择连接数据库：%s", dbName)
+			}
 
-				// 临时将 k.conn 指向 finalDB 来做 ping 测试
-				oldConn := k.conn
-				k.conn = finalDB
-				if err := k.Ping(); err == nil {
-					// 成功使用带 search_path 的连接池
-					_ = oldConn.Close()
-					logger.Infof("人大金仓已配置连接级 search_path：%s", searchPathStr)
-				} else {
-					_ = finalDB.Close()
-					k.conn = oldConn
+			if err := k.ensureSearchPath(attempt, dsn, kingbaseConfigHasExplicitSearchPath(attempt)); err != nil {
+				lastErr = err
+				failures = append(failures, fmt.Sprintf("%s 数据库=%s 配置 search_path 失败: %v", sslLabel, dbName, err))
+				if k.conn != nil {
+					_ = k.conn.Close()
+					k.conn = nil
 				}
+				continue
 			}
-		}
-		if searchPathStr != "" {
-			timeout := k.pingTimeout
-			if timeout <= 0 {
-				timeout = 5 * time.Second
-			}
-			ctx, cancel := utils.ContextWithTimeout(timeout)
-			defer cancel()
-			if _, err := k.conn.ExecContext(ctx, fmt.Sprintf("SET search_path TO %s", searchPathStr)); err != nil {
-				logger.Warnf("人大金仓显式设置 search_path 失败：%v", err)
-			} else {
-				logger.Infof("人大金仓已设置默认 search_path：%s", searchPathStr)
-			}
-		}
 
+			return nil
+		}
+	}
+	return kingbaseConnectFailureError(failures, usingMaintenanceFallback, lastErr)
+}
+
+func (k *KingbaseDB) ensureSearchPath(config connection.ConnectionConfig, baseDSN string, hasExplicitSearchPath bool) error {
+	if k.conn == nil {
+		return fmt.Errorf("连接未打开")
+	}
+	if hasExplicitSearchPath {
 		return nil
 	}
-	return fmt.Errorf("连接建立后验证失败：%s", strings.Join(failures, "；"))
+
+	searchPath, err := k.getSearchPathStr()
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(searchPath) == "" {
+		return nil
+	}
+
+	newDB, err := openKingbaseDB("kingbase", baseDSN+" search_path="+quoteConnValue(searchPath))
+	if err != nil {
+		return fmt.Errorf("打开带 search_path 的连接失败: %w", err)
+	}
+	configureSQLConnectionPool(newDB, "kingbase", config)
+	applySQLSearchPathPoolLifetimeCap(newDB, config)
+	oldConn := k.conn
+	k.conn = newDB
+	if err := k.Ping(); err != nil {
+		_ = newDB.Close()
+		k.conn = oldConn
+		return fmt.Errorf("验证带 search_path 的连接失败: %w", err)
+	}
+
+	_ = oldConn.Close()
+	logger.Infof("人大金仓已配置连接级 search_path：%s", searchPath)
+	return nil
 }
 
 // getSearchPathStr 查询当前数据库中所有用户 schema，配置 DSN 的 search_path。
 // KingBase 默认 search_path 为 "$user", public，对于自定义 schema 下的表不可见。
-func (k *KingbaseDB) getSearchPathStr() string {
+func (k *KingbaseDB) getSearchPathStr() (string, error) {
 	if k.conn == nil {
-		return ""
+		return "", nil
 	}
 
 	query := `SELECT nspname FROM pg_namespace
 		WHERE nspname NOT IN ('pg_catalog', 'information_schema')
-		  AND nspname NOT LIKE 'pg_%'
+		  AND nspname NOT LIKE 'pg|_%' ESCAPE '|'
 		ORDER BY nspname`
 
-	rows, err := k.conn.Query(query)
+	rows, err := k.conn.QueryContext(metadataContextFor(k), query)
 	if err != nil {
-		logger.Warnf("人大金仓查询用户 schema 失败，跳过 search_path 设置：%v", err)
-		return ""
+		return "", fmt.Errorf("查询用户 schema：%w", err)
 	}
 	defer rows.Close()
 
@@ -202,22 +305,26 @@ func (k *KingbaseDB) getSearchPathStr() string {
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {
-			continue
+			return "", fmt.Errorf("扫描用户 schema：%w", err)
 		}
 		name = strings.TrimSpace(name)
 		if name != "" {
 			rawSchemas = append(rawSchemas, name)
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("遍历用户 schema：%w", err)
+	}
 
 	searchPath, _ := buildKingbaseSearchPathCommon(rawSchemas)
-	return searchPath
+	return searchPath, nil
 }
 
 func (k *KingbaseDB) Close() error {
+	k.metadataQueryState = nil
 	// Close SSH forwarder first if exists
 	if k.forwarder != nil {
-		if err := k.forwarder.Close(); err != nil {
+		if err := k.forwarder.Release(); err != nil {
 			logger.Warnf("关闭人大金仓 SSH 端口转发失败：%v", err)
 		}
 		k.forwarder = nil
@@ -254,7 +361,21 @@ func (k *KingbaseDB) QueryContext(ctx context.Context, query string) ([]map[stri
 	}
 	defer rows.Close()
 
-	return scanRows(rows)
+	return scanRowsContext(ctx, rows)
+}
+
+func (k *KingbaseDB) QueryContextWithMessages(ctx context.Context, query string) ([]map[string]interface{}, []string, []string, error) {
+	if k.conn == nil {
+		return nil, nil, nil, fmt.Errorf("连接未打开")
+	}
+
+	conn, err := k.conn.Conn(ctx)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer conn.Close()
+
+	return queryKingbaseConnWithMessages(ctx, conn, query)
 }
 
 func (k *KingbaseDB) Query(query string) ([]map[string]interface{}, []string, error) {
@@ -262,7 +383,7 @@ func (k *KingbaseDB) Query(query string) ([]map[string]interface{}, []string, er
 		return nil, nil, fmt.Errorf("连接未打开")
 	}
 
-	rows, err := k.conn.Query(query)
+	rows, err := k.conn.QueryContext(metadataContextFor(k), query)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -270,37 +391,44 @@ func (k *KingbaseDB) Query(query string) ([]map[string]interface{}, []string, er
 	return scanRows(rows)
 }
 
-func (k *KingbaseDB) ExecContext(ctx context.Context, query string) (int64, error) {
-	if k.conn == nil {
-		return 0, fmt.Errorf("连接未打开")
-	}
-	res, err := k.conn.ExecContext(ctx, query)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
+func (k *KingbaseDB) QueryWithMessages(query string) ([]map[string]interface{}, []string, []string, error) {
+	return k.QueryContextWithMessages(context.Background(), query)
 }
 
-func (k *KingbaseDB) ExecBatchContext(ctx context.Context, query string) (int64, error) {
+func (k *KingbaseDB) OpenSessionExecer(ctx context.Context) (StatementExecer, error) {
 	if k.conn == nil {
-		return 0, fmt.Errorf("连接未打开")
+		return nil, fmt.Errorf("连接未打开")
 	}
-	res, err := k.conn.ExecContext(ctx, query)
+	conn, err := k.conn.Conn(ctx)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return res.RowsAffected()
+	return &kingbaseSessionExecer{sqlConnStatementExecer: &sqlConnStatementExecer{conn: conn}}, nil
 }
 
-func (k *KingbaseDB) Exec(query string) (int64, error) {
-	if k.conn == nil {
-		return 0, fmt.Errorf("连接未打开")
+func (e *kingbaseSessionExecer) QueryWithMessages(query string) ([]map[string]interface{}, []string, []string, error) {
+	return e.QueryContextWithMessages(context.Background(), query)
+}
+
+func (e *kingbaseSessionExecer) QueryContextWithMessages(ctx context.Context, query string) ([]map[string]interface{}, []string, []string, error) {
+	if e == nil || e.conn == nil {
+		return nil, nil, nil, fmt.Errorf("连接未打开")
 	}
-	res, err := k.conn.Exec(query)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
+	return queryKingbaseConnWithMessages(ctx, e.conn, query)
+}
+
+func queryKingbaseConnWithMessages(ctx context.Context, conn *sql.Conn, query string) ([]map[string]interface{}, []string, []string, error) {
+	return querySQLConnWithTextNotices(ctx, conn, query, func(driverConn driver.Conn, addNotice func(string)) {
+		if addNotice == nil {
+			gokb.SetNoticeHandler(driverConn, nil)
+			return
+		}
+		gokb.SetNoticeHandler(driverConn, func(notice *gokb.Error) {
+			if notice != nil {
+				addNotice(notice.Message)
+			}
+		})
+	})
 }
 
 func (k *KingbaseDB) GetDatabases() ([]string, error) {
@@ -373,11 +501,11 @@ func getKingbaseNameFromRow(row map[string]interface{}, keys ...string) string {
 func (k *KingbaseDB) GetTables(dbName string) ([]string, error) {
 	// Kingbase: tables are scoped by the current DB connection; include schema to avoid search_path issues.
 	query := `
-		SELECT table_schema AS schemaname, table_name AS tablename
+		SELECT DISTINCT table_schema AS schemaname, table_name AS tablename
 		FROM information_schema.tables
 		WHERE table_type = 'BASE TABLE'
 		  AND table_schema NOT IN ('pg_catalog', 'information_schema')
-		  AND table_schema NOT LIKE 'pg_%'
+		  AND table_schema NOT LIKE 'pg|_%' ESCAPE '|'
 		ORDER BY table_schema, table_name`
 
 	data, _, err := k.Query(query)
@@ -385,364 +513,65 @@ func (k *KingbaseDB) GetTables(dbName string) ([]string, error) {
 		return nil, err
 	}
 
-	var tables []string
-	for _, row := range data {
-		schema, okSchema := row["schemaname"]
-		name, okName := row["tablename"]
-		if okSchema && okName {
-			tables = append(tables, fmt.Sprintf("%v.%v", schema, name))
-			continue
-		}
-		if val, ok := row["table_name"]; ok {
-			tables = append(tables, fmt.Sprintf("%v", val))
-		}
-	}
-	return tables, nil
+	return parsePostgresTableNames(data), nil
 }
 
 func (k *KingbaseDB) GetCreateStatement(dbName, tableName string) (string, error) {
-	// Kingbase doesn't have "SHOW CREATE TABLE".
-	// We can try pg_dump logic or use a query to reconstruction.
-	// A simple approach is just returning basic info or "Not Supported".
-	// Or we can query information_schema to build it.
-	return "SHOW CREATE TABLE not directly supported in Kingbase/Postgres via SQL", nil
+	// 建表语句由 pg_catalog 自行拼装（见 kingbase_ddl.go）：Kingbase 各版本/兼容模式
+	// 都没有可依赖的 tabledef 函数，sys_get_tabledef 在 V9R3 MySQL 兼容版不存在、V9R1 返回空。
+	return k.buildKingbaseCreateTableStatement(dbName, tableName)
 }
 
 func (k *KingbaseDB) GetColumns(dbName, tableName string) ([]connection.ColumnDefinition, error) {
-	// 解析 schema.table 格式
-	schema := strings.TrimSpace(dbName)
-	table := strings.TrimSpace(tableName)
-
-	// 如果 tableName 包含 schema (格式: schema.table)
-	if parts := strings.SplitN(table, ".", 2); len(parts) == 2 {
-		parsedSchema := strings.TrimSpace(parts[0])
-		parsedTable := strings.TrimSpace(parts[1])
-		if parsedSchema != "" && parsedTable != "" {
-			schema = parsedSchema
-			table = parsedTable
-		}
-	}
-
-	// 如果仍然没有 schema,使用 current_schema()
-	// 这样可以自动匹配当前连接的 search_path
-	if schema == "" {
-		return k.getColumnsWithCurrentSchema(table)
-	}
-
+	schema, table := normalizePGLikeMetadataTable(dbName, tableName)
 	if table == "" {
-		return nil, fmt.Errorf("表名不能为空")
+		return nil, localizedDatabaseRuntimeError("db.backend.error.table_name_required", nil)
 	}
 
-	// 转义函数:处理单引号,移除双引号
-	esc := func(s string) string {
-		// 移除前后的双引号(如果存在)
-		s = strings.Trim(s, "\"")
-		// 转义单引号
-		return strings.ReplaceAll(s, "'", "''")
-	}
-
-	query := fmt.Sprintf(`
-SELECT
-	a.attname AS column_name,
-	pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
-	CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable,
-	pg_get_expr(ad.adbin, ad.adrelid) AS column_default,
-	col_description(a.attrelid, a.attnum) AS comment,
-	CASE WHEN pk.attname IS NOT NULL THEN 'PRI' ELSE '' END AS column_key
-FROM pg_class c
-JOIN pg_namespace n ON n.oid = c.relnamespace
-JOIN pg_attribute a ON a.attrelid = c.oid
-LEFT JOIN pg_attrdef ad ON ad.adrelid = c.oid AND ad.adnum = a.attnum
-LEFT JOIN (
-	SELECT i.indrelid, a3.attname
-	FROM pg_index i
-	JOIN pg_attribute a3 ON a3.attrelid = i.indrelid AND a3.attnum = ANY(i.indkey)
-	WHERE i.indisprimary
-) pk ON pk.indrelid = c.oid AND pk.attname = a.attname
-WHERE c.relkind IN ('r', 'p')
-	AND n.nspname = '%s'
-	AND c.relname = '%s'
-	AND a.attnum > 0
-	AND NOT a.attisdropped
-ORDER BY a.attnum`, esc(schema), esc(table))
-
-	data, _, err := k.Query(query)
+	data, _, err := k.Query(buildKingbaseColumnsMetadataQuery(schema, table))
 	if err != nil {
 		return nil, err
 	}
 
-	var columns []connection.ColumnDefinition
-	for _, row := range data {
-		col := connection.ColumnDefinition{
-			Name:     fmt.Sprintf("%v", row["column_name"]),
-			Type:     fmt.Sprintf("%v", row["data_type"]),
-			Nullable: fmt.Sprintf("%v", row["is_nullable"]),
-			Key:      fmt.Sprintf("%v", row["column_key"]),
-			Extra:    "",
-			Comment:  "",
-		}
-
-		if row["column_default"] != nil {
-			def := fmt.Sprintf("%v", row["column_default"])
-			col.Default = &def
-			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(def)), "nextval(") {
-				col.Extra = "auto_increment"
-			}
-		}
-
-		if v, ok := row["comment"]; ok && v != nil {
-			col.Comment = fmt.Sprintf("%v", v)
-		}
-
-		columns = append(columns, col)
-	}
-	return columns, nil
-}
-
-// getColumnsWithCurrentSchema 使用 current_schema() 查询当前schema的表
-func (k *KingbaseDB) getColumnsWithCurrentSchema(tableName string) ([]connection.ColumnDefinition, error) {
-	table := strings.TrimSpace(tableName)
-	if table == "" {
-		return nil, fmt.Errorf("表名不能为空")
-	}
-
-	// 转义函数
-	esc := func(s string) string {
-		s = strings.Trim(s, "\"")
-		return strings.ReplaceAll(s, "'", "''")
-	}
-
-	// 使用 current_schema() 获取当前schema
-	query := fmt.Sprintf(`
-SELECT
-	a.attname AS column_name,
-	pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
-	CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable,
-	pg_get_expr(ad.adbin, ad.adrelid) AS column_default,
-	col_description(a.attrelid, a.attnum) AS comment,
-	CASE WHEN pk.attname IS NOT NULL THEN 'PRI' ELSE '' END AS column_key
-FROM pg_class c
-JOIN pg_namespace n ON n.oid = c.relnamespace
-JOIN pg_attribute a ON a.attrelid = c.oid
-LEFT JOIN pg_attrdef ad ON ad.adrelid = c.oid AND ad.adnum = a.attnum
-LEFT JOIN (
-	SELECT i.indrelid, a3.attname
-	FROM pg_index i
-	JOIN pg_attribute a3 ON a3.attrelid = i.indrelid AND a3.attnum = ANY(i.indkey)
-	WHERE i.indisprimary
-) pk ON pk.indrelid = c.oid AND pk.attname = a.attname
-WHERE c.relkind IN ('r', 'p')
-	AND n.nspname = current_schema()
-	AND c.relname = '%s'
-	AND a.attnum > 0
-	AND NOT a.attisdropped
-ORDER BY a.attnum`, esc(table))
-
-	data, _, err := k.Query(query)
-	if err != nil {
-		return nil, err
-	}
-
-	var columns []connection.ColumnDefinition
-	for _, row := range data {
-		col := connection.ColumnDefinition{
-			Name:     fmt.Sprintf("%v", row["column_name"]),
-			Type:     fmt.Sprintf("%v", row["data_type"]),
-			Nullable: fmt.Sprintf("%v", row["is_nullable"]),
-			Key:      fmt.Sprintf("%v", row["column_key"]),
-			Extra:    "",
-			Comment:  "",
-		}
-
-		if row["column_default"] != nil {
-			def := fmt.Sprintf("%v", row["column_default"])
-			col.Default = &def
-			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(def)), "nextval(") {
-				col.Extra = "auto_increment"
-			}
-		}
-
-		if v, ok := row["comment"]; ok && v != nil {
-			col.Comment = fmt.Sprintf("%v", v)
-		}
-
-		columns = append(columns, col)
-	}
-	return columns, nil
+	return buildPGLikeColumnDefinitions(data), nil
 }
 
 func (k *KingbaseDB) GetIndexes(dbName, tableName string) ([]connection.IndexDefinition, error) {
-	// 解析 schema.table 格式
-	schema := strings.TrimSpace(dbName)
-	table := strings.TrimSpace(tableName)
-
-	// 如果 tableName 包含 schema (格式: schema.table)
-	if parts := strings.SplitN(table, ".", 2); len(parts) == 2 {
-		parsedSchema := strings.TrimSpace(parts[0])
-		parsedTable := strings.TrimSpace(parts[1])
-		if parsedSchema != "" && parsedTable != "" {
-			schema = parsedSchema
-			table = parsedTable
-		}
-	}
-
+	schema, table := normalizePGLikeMetadataTable(dbName, tableName)
 	if table == "" {
-		return nil, fmt.Errorf("表名不能为空")
+		return nil, localizedDatabaseRuntimeError("db.backend.error.table_name_required", nil)
 	}
 
-	// 转义函数:处理单引号,移除双引号
-	esc := func(s string) string {
-		s = strings.Trim(s, "\"")
-		return strings.ReplaceAll(s, "'", "''")
-	}
-
-	// 构建查询：如果没有指定schema,使用current_schema()
-	var query string
-	if schema != "" {
-		query = fmt.Sprintf(`
-			SELECT
-				i.relname as index_name,
-				a.attname as column_name,
-				ix.indisunique as is_unique
-			FROM
-				pg_class t,
-				pg_class i,
-				pg_index ix,
-				pg_attribute a,
-				pg_namespace n
-			WHERE
-				t.oid = ix.indrelid
-				AND i.oid = ix.indexrelid
-				AND a.attrelid = t.oid
-				AND a.attnum = ANY(ix.indkey)
-				AND t.relkind = 'r'
-				AND t.relname = '%s'
-				AND n.oid = t.relnamespace
-				AND n.nspname = '%s'
-		`, esc(table), esc(schema))
-	} else {
-		query = fmt.Sprintf(`
-			SELECT
-				i.relname as index_name,
-				a.attname as column_name,
-				ix.indisunique as is_unique
-			FROM
-				pg_class t,
-				pg_class i,
-				pg_index ix,
-				pg_attribute a,
-				pg_namespace n
-			WHERE
-				t.oid = ix.indrelid
-				AND i.oid = ix.indexrelid
-				AND a.attrelid = t.oid
-				AND a.attnum = ANY(ix.indkey)
-				AND t.relkind = 'r'
-				AND t.relname = '%s'
-				AND n.oid = t.relnamespace
-				AND n.nspname = current_schema()
-		`, esc(table))
-	}
-
-	data, _, err := k.Query(query)
+	data, err := queryPGLikeIndexesMetadata(k, k.metadataQueryState, schema, table)
 	if err != nil {
 		return nil, err
 	}
 
-	var indexes []connection.IndexDefinition
-	for _, row := range data {
-		nonUnique := 1
-		if val, ok := row["is_unique"]; ok {
-			if b, ok := val.(bool); ok && b {
-				nonUnique = 0
-			}
-		}
-
-		idx := connection.IndexDefinition{
-			Name:       fmt.Sprintf("%v", row["index_name"]),
-			ColumnName: fmt.Sprintf("%v", row["column_name"]),
-			NonUnique:  nonUnique,
-			IndexType:  "BTREE", // Default
-		}
-		indexes = append(indexes, idx)
-	}
-	return indexes, nil
+	return buildPGLikeIndexDefinitions(data), nil
 }
 
 func (k *KingbaseDB) GetForeignKeys(dbName, tableName string) ([]connection.ForeignKeyDefinition, error) {
-	// 解析 schema.table 格式
-	schema := strings.TrimSpace(dbName)
-	table := strings.TrimSpace(tableName)
-
-	// 如果 tableName 包含 schema (格式: schema.table)
-	if parts := strings.SplitN(table, ".", 2); len(parts) == 2 {
-		parsedSchema := strings.TrimSpace(parts[0])
-		parsedTable := strings.TrimSpace(parts[1])
-		if parsedSchema != "" && parsedTable != "" {
-			schema = parsedSchema
-			table = parsedTable
-		}
-	}
-
+	schema, table := normalizePGLikeMetadataTable(dbName, tableName)
 	if table == "" {
-		return nil, fmt.Errorf("表名不能为空")
+		return nil, localizedDatabaseRuntimeError("db.backend.error.table_name_required", nil)
 	}
 
-	// 转义函数:处理单引号,移除双引号
-	esc := func(s string) string {
-		s = strings.Trim(s, "\"")
-		return strings.ReplaceAll(s, "'", "''")
-	}
-
-	// 构建查询：如果没有指定schema,使用current_schema()
-	var query string
-	if schema != "" {
-		query = fmt.Sprintf(`
-			SELECT
-				tc.constraint_name,
-				kcu.column_name,
-				ccu.table_name AS foreign_table_name,
-				ccu.column_name AS foreign_column_name
-			FROM
-				information_schema.table_constraints AS tc
-				JOIN information_schema.key_column_usage AS kcu
-				  ON tc.constraint_name = kcu.constraint_name
-				  AND tc.table_schema = kcu.table_schema
-				JOIN information_schema.constraint_column_usage AS ccu
-				  ON ccu.constraint_name = tc.constraint_name
-				  AND ccu.table_schema = tc.table_schema
-			WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_name='%s' AND tc.table_schema='%s'`,
-			esc(table), esc(schema))
-	} else {
-		query = fmt.Sprintf(`
-			SELECT
-				tc.constraint_name,
-				kcu.column_name,
-				ccu.table_name AS foreign_table_name,
-				ccu.column_name AS foreign_column_name
-			FROM
-				information_schema.table_constraints AS tc
-				JOIN information_schema.key_column_usage AS kcu
-				  ON tc.constraint_name = kcu.constraint_name
-				  AND tc.table_schema = kcu.table_schema
-				JOIN information_schema.constraint_column_usage AS ccu
-				  ON ccu.constraint_name = tc.constraint_name
-				  AND ccu.table_schema = tc.table_schema
-			WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_name='%s' AND tc.table_schema=current_schema()`,
-			esc(table))
-	}
-
-	data, _, err := k.Query(query)
+	data, _, err := k.Query(buildPGLikeForeignKeysMetadataQuery(schema, table))
 	if err != nil {
 		return nil, err
 	}
 
 	var fks []connection.ForeignKeyDefinition
 	for _, row := range data {
+		refSchema := strings.TrimSpace(fmt.Sprintf("%v", row["foreign_table_schema"]))
+		refTable := fmt.Sprintf("%v", row["foreign_table_name"])
+		if refSchema != "" {
+			refTable = refSchema + "." + refTable
+		}
 		fk := connection.ForeignKeyDefinition{
 			Name:           fmt.Sprintf("%v", row["constraint_name"]),
 			ColumnName:     fmt.Sprintf("%v", row["column_name"]),
-			RefTableName:   fmt.Sprintf("%v", row["foreign_table_name"]),
+			RefTableName:   refTable,
 			RefColumnName:  fmt.Sprintf("%v", row["foreign_column_name"]),
 			ConstraintName: fmt.Sprintf("%v", row["constraint_name"]),
 		}
@@ -751,46 +580,93 @@ func (k *KingbaseDB) GetForeignKeys(dbName, tableName string) ([]connection.Fore
 	return fks, nil
 }
 
-func (k *KingbaseDB) GetTriggers(dbName, tableName string) ([]connection.TriggerDefinition, error) {
-	// 解析 schema.table 格式
-	schema := strings.TrimSpace(dbName)
-	table := strings.TrimSpace(tableName)
+func buildKingbaseDatabaseForeignKeysQuery() string {
+	return `
+		SELECT
+			source_ns.nspname AS table_schema,
+			source_table.relname AS table_name,
+			con.conname AS constraint_name,
+			source_column.attname AS column_name,
+			target_ns.nspname AS foreign_table_schema,
+			target_table.relname AS foreign_table_name,
+			target_column.attname AS foreign_column_name
+		FROM pg_catalog.pg_constraint AS con
+		JOIN pg_catalog.pg_class AS source_table
+		  ON source_table.oid = con.conrelid
+		JOIN pg_catalog.pg_namespace AS source_ns
+		  ON source_ns.oid = source_table.relnamespace
+		JOIN pg_catalog.pg_class AS target_table
+		  ON target_table.oid = con.confrelid
+		JOIN pg_catalog.pg_namespace AS target_ns
+		  ON target_ns.oid = target_table.relnamespace
+		JOIN LATERAL pg_catalog.generate_subscripts(con.conkey, 1) AS key_position(position)
+		  ON TRUE
+		JOIN pg_catalog.pg_attribute AS source_column
+		  ON source_column.attrelid = source_table.oid
+		  AND source_column.attnum = con.conkey[key_position.position]
+		JOIN pg_catalog.pg_attribute AS target_column
+		  ON target_column.attrelid = target_table.oid
+		  AND target_column.attnum = con.confkey[key_position.position]
+		WHERE con.contype = 'f'
+		  AND source_ns.nspname NOT IN ('pg_catalog', 'information_schema')
+		  AND source_ns.nspname NOT LIKE 'pg|_%' ESCAPE '|'
+		ORDER BY source_ns.nspname, source_table.relname, con.conname, key_position.position`
+}
 
-	// 如果 tableName 包含 schema (格式: schema.table)
-	if parts := strings.SplitN(table, ".", 2); len(parts) == 2 {
-		parsedSchema := strings.TrimSpace(parts[0])
-		parsedTable := strings.TrimSpace(parts[1])
-		if parsedSchema != "" && parsedTable != "" {
-			schema = parsedSchema
-			table = parsedTable
+func buildKingbaseDatabaseForeignKeys(
+	data []map[string]interface{},
+) map[string][]connection.ForeignKeyDefinition {
+	foreignKeysByTable := make(map[string][]connection.ForeignKeyDefinition)
+	for _, row := range data {
+		sourceSchema := strings.TrimSpace(fmt.Sprint(row["table_schema"]))
+		sourceTable := strings.TrimSpace(fmt.Sprint(row["table_name"]))
+		targetSchema := strings.TrimSpace(fmt.Sprint(row["foreign_table_schema"]))
+		targetTable := strings.TrimSpace(fmt.Sprint(row["foreign_table_name"]))
+		if sourceTable == "" || targetTable == "" {
+			continue
 		}
-	}
 
+		sourceTableName := sourceTable
+		if sourceSchema != "" {
+			sourceTableName = sourceSchema + "." + sourceTable
+		}
+		targetTableName := targetTable
+		if targetSchema != "" {
+			targetTableName = targetSchema + "." + targetTable
+		}
+		constraintName := strings.TrimSpace(fmt.Sprint(row["constraint_name"]))
+		foreignKeysByTable[sourceTableName] = append(
+			foreignKeysByTable[sourceTableName],
+			connection.ForeignKeyDefinition{
+				Name:           constraintName,
+				ColumnName:     strings.TrimSpace(fmt.Sprint(row["column_name"])),
+				RefTableName:   targetTableName,
+				RefColumnName:  strings.TrimSpace(fmt.Sprint(row["foreign_column_name"])),
+				ConstraintName: constraintName,
+			},
+		)
+	}
+	return foreignKeysByTable
+}
+
+// GetDatabaseForeignKeys loads all user-schema foreign keys in one catalog
+// query. The ER diagram uses this snapshot to avoid issuing one metadata query
+// per table on large Kingbase schemas.
+func (k *KingbaseDB) GetDatabaseForeignKeys(_ string) (map[string][]connection.ForeignKeyDefinition, error) {
+	data, _, err := k.Query(buildKingbaseDatabaseForeignKeysQuery())
+	if err != nil {
+		return nil, err
+	}
+	return buildKingbaseDatabaseForeignKeys(data), nil
+}
+
+func (k *KingbaseDB) GetTriggers(dbName, tableName string) ([]connection.TriggerDefinition, error) {
+	schema, table := normalizePGLikeMetadataTable(dbName, tableName)
 	if table == "" {
-		return nil, fmt.Errorf("表名不能为空")
+		return nil, localizedDatabaseRuntimeError("db.backend.error.table_name_required", nil)
 	}
 
-	// 转义函数:处理单引号,移除双引号
-	esc := func(s string) string {
-		s = strings.Trim(s, "\"")
-		return strings.ReplaceAll(s, "'", "''")
-	}
-
-	// 构建查询：如果指定了schema,也加上schema条件
-	var query string
-	if schema != "" {
-		query = fmt.Sprintf(`SELECT trigger_name, action_timing, event_manipulation
-			FROM information_schema.triggers
-			WHERE event_object_table = '%s' AND event_object_schema = '%s'`,
-			esc(table), esc(schema))
-	} else {
-		query = fmt.Sprintf(`SELECT trigger_name, action_timing, event_manipulation
-			FROM information_schema.triggers
-			WHERE event_object_table = '%s' AND event_object_schema = current_schema()`,
-			esc(table))
-	}
-
-	data, _, err := k.Query(query)
+	data, err := queryPGLikeTriggersMetadata(k, schema, table)
 	if err != nil {
 		return nil, err
 	}
@@ -798,10 +674,11 @@ func (k *KingbaseDB) GetTriggers(dbName, tableName string) ([]connection.Trigger
 	var triggers []connection.TriggerDefinition
 	for _, row := range data {
 		trig := connection.TriggerDefinition{
-			Name:      fmt.Sprintf("%v", row["trigger_name"]),
-			Timing:    fmt.Sprintf("%v", row["action_timing"]),
-			Event:     fmt.Sprintf("%v", row["event_manipulation"]),
-			Statement: "SOURCE HIDDEN",
+			Name:        fmt.Sprintf("%v", row["trigger_name"]),
+			Timing:      fmt.Sprintf("%v", row["action_timing"]),
+			Event:       fmt.Sprintf("%v", row["event_manipulation"]),
+			Statement:   "SOURCE HIDDEN",
+			Orientation: getPGLikeTriggerOrientation(row),
 		}
 		triggers = append(triggers, trig)
 	}
@@ -821,7 +698,7 @@ func (k *KingbaseDB) ApplyChanges(tableName string, changes connection.ChangeSet
 
 	schema, table := splitKingbaseQualifiedTable(tableName)
 	if table == "" {
-		return fmt.Errorf("表名不能为空")
+		return localizedDatabaseRuntimeError("db.backend.error.table_name_required", nil)
 	}
 
 	qualifiedTable := ""
@@ -883,87 +760,21 @@ func (k *KingbaseDB) ApplyChanges(tableName string, changes connection.ChangeSet
 		}
 	}
 
-	// 3. Inserts
-	for _, row := range changes.Inserts {
-		var cols []string
-		var placeholders []string
-		var args []interface{}
-		idx := 0
-
-		for k, v := range row {
-			idx++
-			cols = append(cols, quoteKingbaseIdent(k))
-			placeholders = append(placeholders, fmt.Sprintf("$%d", idx))
-			args = append(args, v)
-		}
-
-		if len(cols) == 0 {
-			continue
-		}
-
-		query := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", qualifiedTable, strings.Join(cols, ", "), strings.Join(placeholders, ", "))
-		if _, err := tx.Exec(query, args...); err != nil {
-			return fmt.Errorf("插入失败：%v; sql=%s", err, query)
-		}
+	if err := execParameterizedInsertBatches(parameterizedInsertConfig{
+		Table:       qualifiedTable,
+		Rows:        changes.Inserts,
+		QuoteColumn: quoteKingbaseIdent,
+		Placeholder: func(idx int) string {
+			return fmt.Sprintf("$%d", idx)
+		},
+		Exec: func(query string, args ...interface{}) (sql.Result, error) {
+			return tx.Exec(query, args...)
+		},
+	}); err != nil {
+		return err
 	}
 
 	return tx.Commit()
-}
-
-func normalizeKingbaseIdentifier(raw string) string {
-	return normalizeKingbaseIdentCommon(raw)
-}
-
-// kingbaseIdentNeedsQuote 判断标识符是否需要双引号包裹。
-// 与前端 sql.ts 中 needsQuote 逻辑保持一致。
-func kingbaseIdentNeedsQuote(ident string) bool {
-	if ident == "" {
-		return false
-	}
-	// 不是合法裸标识符格式（必须以字母或下划线开头，仅含字母、数字、下划线）
-	if matched, _ := regexp.MatchString(`^[a-zA-Z_][a-zA-Z0-9_]*$`, ident); !matched {
-		return true
-	}
-	// 包含大写字母时需要引号保护（KingbaseES/PostgreSQL 默认将未加引号的标识符折叠为小写）
-	for _, r := range ident {
-		if r >= 'A' && r <= 'Z' {
-			return true
-		}
-	}
-	// 是 SQL 保留字
-	return isKingbaseReservedWord(ident)
-}
-
-// isKingbaseReservedWord 检查是否为常见 SQL 保留字（简化版，与前端保持一致）。
-func isKingbaseReservedWord(ident string) bool {
-	switch strings.ToLower(ident) {
-	case "select", "from", "where", "table", "index", "user", "order", "group", "by",
-		"limit", "offset", "and", "or", "not", "null", "true", "false", "key",
-		"primary", "foreign", "references", "default", "constraint",
-		"create", "drop", "alter", "insert", "update", "delete", "set", "values", "into",
-		"join", "left", "right", "inner", "outer", "on", "as", "is", "in", "like",
-		"between", "case", "when", "then", "else", "end", "having", "distinct",
-		"all", "any", "exists", "union", "except", "intersect",
-		"column", "check", "unique", "with", "grant", "revoke", "trigger",
-		"begin", "commit", "rollback", "schema", "database", "view", "function",
-		"procedure", "sequence", "type", "domain", "role", "session", "current",
-		"authorization", "cross", "full", "natural", "some", "cast", "fetch",
-		"for", "to", "do", "if", "return", "returns", "declare", "cursor", "server", "owner":
-		return true
-	}
-	return false
-}
-
-func quoteKingbaseIdent(name string) string {
-	n := normalizeKingbaseIdentifier(name)
-	if n == "" {
-		return "\"\""
-	}
-	if !kingbaseIdentNeedsQuote(n) {
-		return n
-	}
-	n = strings.ReplaceAll(n, `"`, `""`)
-	return `"` + n + `"`
 }
 
 func splitKingbaseQualifiedTable(tableName string) (schema string, table string) {
@@ -973,11 +784,19 @@ func splitKingbaseQualifiedTable(tableName string) (schema string, table string)
 func (k *KingbaseDB) GetAllColumns(dbName string) ([]connection.ColumnDefinitionWithTable, error) {
 	// dbName 在本项目语义里是“数据库”，schema 由 table_schema 决定；这里返回全部用户 schema 的列用于查询提示。
 	query := `
-		SELECT table_schema, table_name, column_name, data_type
-		FROM information_schema.columns
-		WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
-		  AND table_schema NOT LIKE 'pg_%'
-		ORDER BY table_schema, table_name, ordinal_position`
+		SELECT
+			c.table_schema,
+			c.table_name,
+			c.column_name,
+			c.data_type,
+			col_description(cls.oid, a.attnum) AS comment
+		FROM information_schema.columns c
+		LEFT JOIN pg_namespace n ON n.nspname = c.table_schema
+		LEFT JOIN pg_class cls ON cls.relnamespace = n.oid AND cls.relname = c.table_name
+		LEFT JOIN pg_attribute a ON a.attrelid = cls.oid AND a.attname = c.column_name
+		WHERE c.table_schema NOT IN ('pg_catalog', 'information_schema')
+		  AND c.table_schema NOT LIKE 'pg|_%' ESCAPE '|'
+		ORDER BY c.table_schema, c.table_name, c.ordinal_position`
 
 	data, _, err := k.Query(query)
 	if err != nil {
@@ -996,6 +815,7 @@ func (k *KingbaseDB) GetAllColumns(dbName string) ([]connection.ColumnDefinition
 			TableName: tableName,
 			Name:      fmt.Sprintf("%v", row["column_name"]),
 			Type:      fmt.Sprintf("%v", row["data_type"]),
+			Comment:   fmt.Sprintf("%v", row["comment"]),
 		}
 		cols = append(cols, col)
 	}

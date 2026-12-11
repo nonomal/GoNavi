@@ -7,22 +7,34 @@ import {
 } from './aiProviderEditorState';
 
 describe('aiProviderEditorState', () => {
-  it('resets clearProviderSecret when starting add flow', () => {
+  it('starts add flow with idle test state', () => {
     const session = buildAddProviderEditorSession({
-      previousClearProviderSecret: true,
       presetBackendType: 'openai',
       presetBaseUrl: 'https://api.openai.com/v1',
       presetModel: 'gpt-4.1',
     });
 
-    expect(session.clearProviderSecret).toBe(false);
     expect(session.isEditing).toBe(true);
     expect(session.testStatus).toBe('idle');
   });
 
-  it('resets clearProviderSecret when starting edit flow', () => {
+  it('carries local CLI authentication into a new provider form', () => {
+    const session = buildAddProviderEditorSession({
+      presetKey: 'codex',
+      presetBackendType: 'custom',
+      presetBaseUrl: '',
+      presetModel: '',
+      apiFormat: 'codex-cli',
+      authMode: 'local-cli',
+      connectionMode: 'subscription',
+    });
+
+    expect(session.editingProvider?.authMode).toBe('local-cli');
+    expect(session.formValues).toMatchObject({ authMode: 'local-cli', connectionMode: 'subscription', apiKey: '' });
+  });
+
+  it('starts edit flow with the target provider', () => {
     const session = buildEditProviderEditorSession({
-      previousClearProviderSecret: true,
       provider: {
         id: 'provider-1',
         type: 'openai',
@@ -32,17 +44,13 @@ describe('aiProviderEditorState', () => {
       },
     });
 
-    expect(session.clearProviderSecret).toBe(false);
     expect(session.isEditing).toBe(true);
     expect(session.editingProvider?.id).toBe('provider-1');
   });
 
-  it('resets clearProviderSecret when the modal closes', () => {
-    const session = buildClosedProviderEditorSession({
-      previousClearProviderSecret: true,
-    });
+  it('clears edit session when the modal closes', () => {
+    const session = buildClosedProviderEditorSession();
 
-    expect(session.clearProviderSecret).toBe(false);
     expect(session.isEditing).toBe(false);
     expect(session.editingProvider).toBeNull();
   });

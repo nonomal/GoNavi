@@ -9,19 +9,62 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
 
 	ai "GoNavi-Wails/internal/ai"
+	"GoNavi-Wails/internal/logger"
 )
 
-var claudeLookPath = exec.LookPath
+var claudeLookPath = lookupLocalCLICommand
 var claudeCommandContext = exec.CommandContext
+var claudeEvalSymlinks = filepath.EvalSymlinks
 var claudeCLIRequestTimeout = 90 * time.Second
+var claudeCLIAuthStatusTimeout = 10 * time.Second
 
-// ClaudeCLIProvider 通过 Claude Code CLI 发送聊天请求
-// 适用于 anyrouter/newapi 等只支持 Claude Code 协议的代理服务
+var claudeCLILocalAuthIsolationEnvKeys = []string{
+	"CLAUDE_CODE_DISABLE_CLAUDE_MDS",
+	"CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+	"CLAUDE_CODE_DISABLE_POLICY_SKILLS",
+	"CLAUDE_CODE_DISABLE_CLAUDE_API_SKILL",
+	"CLAUDE_CODE_DISABLE_OFFICIAL_MARKETPLACE_AUTOINSTALL",
+	"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+}
+
+var claudeCLILocalAuthSettings = buildClaudeCLILocalAuthSettings()
+
+func buildClaudeCLILocalAuthSettings() string {
+	settings := map[string]any{
+		"claudeMdExcludes": []string{"**"},
+		"disableAllHooks":  true,
+		"enabledPlugins":   map[string]bool{},
+	}
+	encoded, err := json.Marshal(settings)
+	if err != nil {
+		panic(fmt.Sprintf("encode Claude CLI isolation settings: %v", err))
+	}
+	return string(encoded)
+}
+
+type claudeCLIAuthStatus struct {
+	LoggedIn     bool   `json:"loggedIn"`
+	AuthMethod   string `json:"authMethod"`
+	APIProvider  string `json:"apiProvider"`
+	APIKeySource string `json:"apiKeySource"`
+	// SubscriptionType 是新版 Claude Code 直接给出的订阅事实（如 max / pro / team）。
+	// 它比 authMethod 的措辞可靠：2.1.241 起订阅登录的 authMethod 已改报 "claude.ai"，
+	// 只按旧的 oauth 词表判定会把真实的 Max 订阅误判成"未连接"。
+	SubscriptionType string `json:"subscriptionType"`
+}
+
+type claudeCLICommand struct {
+	Path string
+}
+
+// ClaudeCLIProvider 通过 Claude Code CLI 发送聊天请求。
+// AuthMode=local-cli 时复用 Claude Code 官方登录态；其他配置仍支持兼容代理服务。
 type ClaudeCLIProvider struct {
 	config ai.ProviderConfig
 }
@@ -36,12 +79,76 @@ func (p *ClaudeCLIProvider) Name() string {
 }
 
 func (p *ClaudeCLIProvider) Validate() error {
-	_, err := claudeLookPath("claude")
+	_, err := resolveClaudeCLICommand(runtime.GOOS, runtime.GOARCH, lookPathWithOverride(p.config.CLIPath, claudeLookPath), fileExists)
 	if err != nil {
-		return fmt.Errorf("未找到 claude 命令，请先安装 Claude Code CLI: npm install -g @anthropic-ai/claude-code")
+		return err
 	}
 	if _, err := resolveClaudeCodeGitBashPath(os.Environ(), runtime.GOOS, claudeLookPath, fileExists); err != nil {
 		return err
+	}
+	return nil
+}
+
+// CheckClaudeCLILocalAuth validates the local Claude Code authentication
+// without sending a model request or consuming model quota.
+func CheckClaudeCLILocalAuth(ctx context.Context) error {
+	return CheckClaudeCLILocalAuthWithConfig(ctx, ai.ProviderConfig{AuthMode: "local-cli"})
+}
+
+// CheckClaudeCLILocalAuthWithConfig applies the same executable override and
+// environment policy as the model request it validates.
+func CheckClaudeCLILocalAuthWithConfig(ctx context.Context, config ai.ProviderConfig) error {
+	config.AuthMode = "local-cli"
+	command, err := resolveClaudeCLICommand(runtime.GOOS, runtime.GOARCH, lookPathWithOverride(config.CLIPath, claudeLookPath), fileExists)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := ensureClaudeCLITimeout(ctx, claudeCLIAuthStatusTimeout)
+	defer cancel()
+
+	args := append(buildClaudeCLILocalAuthIsolationArgs(), "auth", "status", "--json")
+	cmd := newClaudeCLICommand(ctx, command.Path, args...)
+	env, err := buildClaudeCLIEnv(config, cmd.Environ(), runtime.GOOS, claudeLookPath, fileExists)
+	if err != nil {
+		return err
+	}
+	cmd.Env = EnrichCLICommandPATH(env, command.Path)
+
+	output, commandErr := cmd.Output()
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return context.Canceled
+	}
+	if isClaudeCLITimeout(ctx, commandErr) {
+		return fmt.Errorf("Claude Code authentication status check timed out after %s", claudeCLIAuthStatusTimeout)
+	}
+
+	var status claudeCLIAuthStatus
+	parseErr := json.Unmarshal(output, &status)
+	if parseErr == nil {
+		if err := validateClaudeCLILocalAuthStatus(status); err != nil {
+			return err
+		}
+		if commandErr == nil {
+			return nil
+		}
+	}
+
+	if commandErr != nil {
+		detail := strings.TrimSpace(commandErr.Error())
+		if exitErr, ok := commandErr.(*exec.ExitError); ok {
+			if stderr := strings.TrimSpace(string(exitErr.Stderr)); stderr != "" {
+				detail = stderr
+			}
+		}
+		return fmt.Errorf("Claude Code authentication status check failed: %s", detail)
+	}
+	return fmt.Errorf("parse Claude Code authentication status failed: %w", parseErr)
+}
+
+func validateClaudeCLILocalAuthStatus(status claudeCLIAuthStatus) error {
+	if !status.LoggedIn {
+		return fmt.Errorf("Claude Code CLI is not authenticated; run claude auth login or configure an API key in Claude Code")
 	}
 	return nil
 }
@@ -51,30 +158,62 @@ func (p *ClaudeCLIProvider) Chat(ctx context.Context, req ai.ChatRequest) (*ai.C
 	if err := p.Validate(); err != nil {
 		return nil, err
 	}
+	if isLocalCLIAuthMode(p.config) {
+		if err := CheckClaudeCLILocalAuthWithConfig(ctx, p.config); err != nil {
+			return nil, err
+		}
+	}
 
 	ctx, cancel := ensureClaudeCLITimeout(ctx, claudeCLIRequestTimeout)
 	defer cancel()
 
 	prompt := buildPrompt(req.Messages)
-	args := []string{"-p", prompt, "--output-format", "json", "--no-session-persistence"}
+	args := buildClaudeCLIArgs(p.config, prompt, false)
 	if p.config.Model != "" {
 		args = append(args, "--model", p.config.Model)
 	}
 
-	cmd := claudeCommandContext(ctx, "claude", args...)
+	command, err := resolveClaudeCLICommand(runtime.GOOS, runtime.GOARCH, lookPathWithOverride(p.config.CLIPath, claudeLookPath), fileExists)
+	if err != nil {
+		return nil, err
+	}
+	cmd := newClaudeCLICommand(ctx, command.Path, args...)
 	if err := p.setEnv(cmd); err != nil {
 		return nil, err
 	}
+	cleanup, err := configureClaudeCLILocalAuthCommand(cmd, p.config, prompt)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	requestLog := logAIUpstreamRequestStart(
+		p.Name(),
+		"CLI",
+		claudeCLIEndpointForLog(p.config),
+		buildClaudeCLIRequestLogBody("json", args, prompt, p.config, req),
+	)
+	var requestErr error
+	defer func() {
+		logAIUpstreamRequestFinish(requestLog, 0, requestErr)
+	}()
 
 	output, err := cmd.Output()
 	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			requestErr = context.Canceled
+			return nil, context.Canceled
+		}
 		if isClaudeCLITimeout(ctx, err) {
-			return nil, fmt.Errorf("claude CLI 执行超时（%s），当前 Base URL 或 API Key 可能没有返回有效响应", claudeCLIRequestTimeout)
+			requestErr = fmt.Errorf("claude CLI timed out after %s; the current Base URL or API key may not be returning a valid response", claudeCLIRequestTimeout)
+			return nil, requestErr
 		}
 		if exitErr, ok := err.(*exec.ExitError); ok {
-			return nil, fmt.Errorf("claude CLI 执行失败: %s", string(exitErr.Stderr))
+			requestErr = fmt.Errorf("claude CLI execution failed: %s", string(exitErr.Stderr))
+			return nil, requestErr
 		}
-		return nil, fmt.Errorf("claude CLI 执行失败: %w", err)
+		requestErr = fmt.Errorf("claude CLI execution failed: %w", err)
+		return nil, requestErr
 	}
 
 	// 解析 JSON 输出
@@ -84,10 +223,11 @@ func (p *ClaudeCLIProvider) Chat(ctx context.Context, req ai.ChatRequest) (*ai.C
 		return &ai.ChatResponse{Content: strings.TrimSpace(string(output))}, nil
 	}
 	if errMsg, hasError := extractClaudeCLIEventError(result); hasError {
-		return nil, fmt.Errorf("claude CLI 返回错误: %s", errMsg)
+		requestErr = fmt.Errorf("claude CLI returned an error: %s", errMsg)
+		return nil, requestErr
 	}
 
-	return &ai.ChatResponse{Content: result.Result}, nil
+	return &ai.ChatResponse{Content: result.Result, TokensUsed: normalizeClaudeCLIUsage(result.Usage)}, nil
 }
 
 // ChatStream 流式聊天：调用 claude -p "prompt" --output-format stream-json
@@ -95,29 +235,55 @@ func (p *ClaudeCLIProvider) ChatStream(ctx context.Context, req ai.ChatRequest, 
 	if err := p.Validate(); err != nil {
 		return err
 	}
+	if isLocalCLIAuthMode(p.config) {
+		if err := CheckClaudeCLILocalAuthWithConfig(ctx, p.config); err != nil {
+			return err
+		}
+	}
 
 	ctx, cancel := ensureClaudeCLITimeout(ctx, claudeCLIRequestTimeout)
 	defer cancel()
 
 	prompt := buildPrompt(req.Messages)
-	args := []string{"-p", prompt, "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--no-session-persistence"}
+	args := buildClaudeCLIArgs(p.config, prompt, true)
 	if p.config.Model != "" {
 		args = append(args, "--model", p.config.Model)
 	}
 
-	fmt.Printf("[ClaudeCLI DEBUG] Running: claude %v\n", args)
-
-	cmd := claudeCommandContext(ctx, "claude", args...)
+	command, err := resolveClaudeCLICommand(runtime.GOOS, runtime.GOARCH, lookPathWithOverride(p.config.CLIPath, claudeLookPath), fileExists)
+	if err != nil {
+		return err
+	}
+	cmd := newClaudeCLICommand(ctx, command.Path, args...)
 	if err := p.setEnv(cmd); err != nil {
 		return err
 	}
+	cleanup, err := configureClaudeCLILocalAuthCommand(cmd, p.config, prompt)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
 
-	// 关闭 stdin，防止 claude CLI 等待输入
-	cmd.Stdin = nil
+	requestLog := logAIUpstreamRequestStart(
+		p.Name(),
+		"CLI",
+		claudeCLIEndpointForLog(p.config),
+		buildClaudeCLIRequestLogBody("stream-json", args, prompt, p.config, req),
+	)
+	var requestErr error
+	defer func() {
+		logAIUpstreamRequestFinish(requestLog, 0, requestErr)
+	}()
+
+	// 代理模式的 prompt 已在 argv 中；本机 CLI 模式则通过 stdin 传入，避免出现在进程列表。
+	if !isLocalCLIAuthMode(p.config) {
+		cmd.Stdin = nil
+	}
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return fmt.Errorf("创建 stdout 管道失败: %w", err)
+		requestErr = fmt.Errorf("failed to create stdout pipe: %w", err)
+		return requestErr
 	}
 
 	// 捕获 stderr
@@ -125,10 +291,17 @@ func (p *ClaudeCLIProvider) ChatStream(ctx context.Context, req ai.ChatRequest, 
 	cmd.Stderr = &stderrBuf
 
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("启动 claude CLI 失败: %w", err)
+		if errors.Is(ctx.Err(), context.Canceled) {
+			requestErr = context.Canceled
+			return context.Canceled
+		}
+		requestErr = fmt.Errorf("failed to start claude CLI: %w", err)
+		return requestErr
 	}
 
-	fmt.Printf("[ClaudeCLI DEBUG] Process started, PID: %d\n", cmd.Process.Pid)
+	if cmd.Process != nil {
+		logger.Infof("ClaudeCLI 请求进程已启动：requestId=%s pid=%d", requestLog.id, cmd.Process.Pid)
+	}
 
 	// 前端已有 loading 动画，无需在 content 中注入"正在思考"
 
@@ -142,11 +315,9 @@ func (p *ClaudeCLIProvider) ChatStream(ctx context.Context, req ai.ChatRequest, 
 			continue
 		}
 
-		fmt.Printf("[ClaudeCLI DEBUG] Line: %s\n", line[:min(len(line), 200)])
-
 		var event cliStreamEvent
 		if err := json.Unmarshal([]byte(line), &event); err != nil {
-			fmt.Printf("[ClaudeCLI DEBUG] Non-JSON line: %s\n", line)
+			logger.Warnf("ClaudeCLI 忽略非 JSON 输出：requestId=%s line=%s", requestLog.id, RedactAIUpstreamLogText(line))
 			continue
 		}
 
@@ -155,6 +326,7 @@ func (p *ClaudeCLIProvider) ChatStream(ctx context.Context, req ai.ChatRequest, 
 			if isClaudeCLISystemRetryEvent(event) {
 				if errMsg, hasError := extractClaudeCLISystemRetryError(event); hasError {
 					callback(ai.StreamChunk{Error: errMsg, Done: true})
+					requestErr = fmt.Errorf("claude CLI authentication failed: %s", errMsg)
 					if cmd.Process != nil {
 						_ = cmd.Process.Kill()
 					}
@@ -165,6 +337,7 @@ func (p *ClaudeCLIProvider) ChatStream(ctx context.Context, req ai.ChatRequest, 
 		case "assistant":
 			if errMsg, hasError := extractClaudeCLIEventError(event); hasError {
 				callback(ai.StreamChunk{Error: errMsg, Done: true})
+				requestErr = fmt.Errorf("claude CLI returned an error: %s", errMsg)
 				_ = cmd.Wait()
 				return nil
 			}
@@ -188,16 +361,23 @@ func (p *ClaudeCLIProvider) ChatStream(ctx context.Context, req ai.ChatRequest, 
 		case "result":
 			if errMsg, hasError := extractClaudeCLIEventError(event); hasError {
 				callback(ai.StreamChunk{Error: errMsg, Done: true})
+				requestErr = fmt.Errorf("claude CLI returned an error: %s", errMsg)
 				_ = cmd.Wait()
 				return nil
 			}
 			// 最终结果事件 — 不发送 content（assistant 事件已包含），只标记完成
-			callback(ai.StreamChunk{Done: true})
+			var usage *ai.TokenUsage
+			if event.Usage != nil {
+				normalized := normalizeClaudeCLIUsage(event.Usage)
+				usage = &normalized
+			}
+			callback(ai.StreamChunk{Done: true, Usage: usage})
 			_ = cmd.Wait()
 			return nil
 		case "error":
 			errMsg, _ := extractClaudeCLIEventError(event)
 			callback(ai.StreamChunk{Error: errMsg, Done: true})
+			requestErr = fmt.Errorf("claude CLI returned an error: %s", errMsg)
 			_ = cmd.Wait()
 			return nil
 		}
@@ -205,21 +385,26 @@ func (p *ClaudeCLIProvider) ChatStream(ctx context.Context, req ai.ChatRequest, 
 
 	waitErr := cmd.Wait()
 	stderrStr := strings.TrimSpace(stderrBuf.String())
-	fmt.Printf("[ClaudeCLI DEBUG] Process exited. stderr: %s\n", stderrStr)
+	if errors.Is(ctx.Err(), context.Canceled) {
+		requestErr = context.Canceled
+		return context.Canceled
+	}
 
 	if isClaudeCLITimeout(ctx, waitErr) {
+		requestErr = fmt.Errorf("claude CLI timed out after %s; the current Base URL or API key may not be returning a valid response", claudeCLIRequestTimeout)
 		callback(ai.StreamChunk{
-			Error: fmt.Sprintf("claude CLI 执行超时（%s），当前 Base URL 或 API Key 可能没有返回有效响应", claudeCLIRequestTimeout),
+			Error: requestErr.Error(),
 			Done:  true,
 		})
 		return nil
 	}
 
 	if waitErr != nil {
-		errMsg := fmt.Sprintf("claude CLI 异常退出: %v", waitErr)
+		errMsg := fmt.Sprintf("claude CLI exited unexpectedly: %v", waitErr)
 		if stderrStr != "" {
-			errMsg = fmt.Sprintf("claude CLI 异常退出: %s", stderrStr)
+			errMsg = fmt.Sprintf("claude CLI exited unexpectedly: %s", stderrStr)
 		}
+		requestErr = fmt.Errorf("%s", errMsg)
 		callback(ai.StreamChunk{Error: errMsg, Done: true})
 		return nil
 	}
@@ -242,6 +427,227 @@ func isClaudeCLITimeout(ctx context.Context, err error) bool {
 	return errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)
 }
 
+func newClaudeCLICommand(ctx context.Context, name string, args ...string) *exec.Cmd {
+	return newLocalCLICommand(claudeCommandContext, ctx, name, args...)
+}
+
+func claudeCLIEndpointForLog(config ai.ProviderConfig) string {
+	baseURL := strings.TrimRight(strings.TrimSpace(config.BaseURL), "/")
+	if baseURL != "" {
+		return sanitizeAIUpstreamURL(baseURL)
+	}
+	return "claude://cli"
+}
+
+func buildClaudeCLIRequestLogBody(outputFormat string, args []string, prompt string, config ai.ProviderConfig, req ai.ChatRequest) map[string]any {
+	return map[string]any{
+		"command":       "claude",
+		"args":          claudeCLIArgsForLog(args),
+		"prompt":        prompt,
+		"output_format": outputFormat,
+		"model":         strings.TrimSpace(config.Model),
+		"base_url":      claudeCLIEndpointForLog(config),
+		"has_api_key":   strings.TrimSpace(config.APIKey) != "",
+		"message_count": len(req.Messages),
+		"tool_count":    len(req.Tools),
+		"tool_names":    claudeCLIToolNamesForLog(req.Tools),
+	}
+}
+
+func resolveClaudeCLICommand(goos, goarch string, lookPath func(string) (string, error), exists func(string) bool) (claudeCLICommand, error) {
+	if strings.EqualFold(strings.TrimSpace(goos), "windows") {
+		if launcherPath, err := lookPath("claude.cmd"); err == nil && exists(launcherPath) {
+			for _, nativePath := range claudeNPMNativeBinaryCandidates(launcherPath, goos, goarch) {
+				if exists(nativePath) {
+					return claudeCLICommand{Path: nativePath}, nil
+				}
+			}
+		}
+
+		if path, err := lookPath("claude.exe"); err == nil && exists(path) {
+			return claudeCLICommand{Path: path}, nil
+		}
+		if path, err := lookPath("claude"); err == nil && exists(path) && strings.EqualFold(filepath.Ext(path), ".exe") {
+			return claudeCLICommand{Path: path}, nil
+		}
+		return claudeCLICommand{}, claudeCLIInstallError()
+	}
+
+	path, err := lookPath("claude")
+	if err != nil || !exists(path) {
+		return claudeCLICommand{}, claudeCLIInstallError()
+	}
+	for _, nativePath := range claudeNPMNativeBinaryCandidates(path, goos, goarch) {
+		if exists(nativePath) {
+			return claudeCLICommand{Path: nativePath}, nil
+		}
+	}
+	return claudeCLICommand{Path: path}, nil
+}
+
+func claudeNPMNativeBinaryCandidates(launcherPath, goos, goarch string) []string {
+	packageRoots := []string{
+		filepath.Join(filepath.Dir(launcherPath), "node_modules", "@anthropic-ai", "claude-code"),
+		filepath.Join(filepath.Dir(filepath.Dir(launcherPath)), "lib", "node_modules", "@anthropic-ai", "claude-code"),
+		filepath.Join(filepath.Dir(filepath.Dir(launcherPath)), "@anthropic-ai", "claude-code"),
+	}
+
+	resolvedPath := ""
+	if resolved, err := claudeEvalSymlinks(launcherPath); err == nil {
+		resolvedPath = resolved
+		packageRoots = append(packageRoots,
+			filepath.Join(filepath.Dir(resolved), "node_modules", "@anthropic-ai", "claude-code"),
+			filepath.Join(filepath.Dir(filepath.Dir(resolved)), "lib", "node_modules", "@anthropic-ai", "claude-code"),
+			filepath.Join(filepath.Dir(filepath.Dir(resolved)), "@anthropic-ai", "claude-code"),
+		)
+		if strings.EqualFold(filepath.Base(resolved), "claude.exe") && strings.EqualFold(filepath.Base(filepath.Dir(resolved)), "bin") {
+			packageRoots = append(packageRoots, filepath.Dir(filepath.Dir(resolved)))
+		}
+	}
+
+	platformPackage, platformBinary, hasPlatformPackage := claudeNPMPlatformTarget(goos, goarch)
+	seen := make(map[string]struct{})
+	candidates := make([]string, 0, len(packageRoots)*3+1)
+	appendCandidate := func(candidate string) {
+		candidate = filepath.Clean(candidate)
+		key := candidate
+		if strings.EqualFold(strings.TrimSpace(goos), "windows") {
+			key = strings.ToLower(candidate)
+		}
+		if _, found := seen[key]; found {
+			return
+		}
+		seen[key] = struct{}{}
+		candidates = append(candidates, candidate)
+	}
+
+	if resolvedPath != "" && strings.EqualFold(filepath.Ext(resolvedPath), ".exe") {
+		appendCandidate(resolvedPath)
+	}
+	for _, packageRoot := range packageRoots {
+		if hasPlatformPackage {
+			appendCandidate(filepath.Join(filepath.Dir(packageRoot), platformPackage, platformBinary))
+			appendCandidate(filepath.Join(packageRoot, "node_modules", "@anthropic-ai", platformPackage, platformBinary))
+		}
+		appendCandidate(filepath.Join(packageRoot, "bin", "claude.exe"))
+	}
+	return candidates
+}
+
+func claudeNPMPlatformTarget(goos, goarch string) (packageName, binaryName string, ok bool) {
+	arch := strings.ToLower(strings.TrimSpace(goarch))
+	archName := ""
+	switch arch {
+	case "amd64":
+		archName = "x64"
+	case "arm64":
+		archName = "arm64"
+	default:
+		return "", "", false
+	}
+
+	switch strings.ToLower(strings.TrimSpace(goos)) {
+	case "windows":
+		return "claude-code-win32-" + archName, "claude.exe", true
+	case "darwin":
+		return "claude-code-darwin-" + archName, "claude", true
+	case "linux":
+		return "claude-code-linux-" + archName, "claude", true
+	default:
+		return "", "", false
+	}
+}
+
+func claudeCLIInstallError() error {
+	return fmt.Errorf("claude command was not found; install Claude Code CLI first: npm install -g @anthropic-ai/claude-code")
+}
+
+func buildClaudeCLIArgs(config ai.ProviderConfig, prompt string, stream bool) []string {
+	args := []string{"--print"}
+	if !isLocalCLIAuthMode(config) {
+		args = []string{"-p", prompt}
+	}
+	outputFormat := "json"
+	if stream {
+		outputFormat = "stream-json"
+	}
+	args = append(args, "--output-format", outputFormat)
+	if stream {
+		args = append(args, "--verbose", "--include-partial-messages")
+	}
+	args = append(args, "--no-session-persistence")
+	if isLocalCLIAuthMode(config) {
+		args = append(args, buildClaudeCLILocalAuthIsolationArgs()...)
+	}
+	// Claude Code 对非法 --effort 只打警告然后静默降级为默认档位并照常执行，
+	// 所以这里必须先按能力表校验；下发一个会被降级的值等于让用户以为档位生效了。
+	if capability, ok := LookupCLICapability("claude-cli"); ok {
+		if effort, err := capability.NormalizeEffort(config.Effort); err == nil {
+			args = capability.AppendEffortArgs(args, effort)
+		}
+	}
+	return args
+}
+
+func buildClaudeCLILocalAuthIsolationArgs() []string {
+	// Claude Code 2.1.132 ties Windows credential loading to the user source.
+	// Keep that source for OAuth, API-key helpers, and user-configured auth, then
+	// neutralize its executable and instruction-bearing extensions explicitly.
+	return []string{
+		"--setting-sources", "user",
+		"--settings", claudeCLILocalAuthSettings,
+		"--strict-mcp-config",
+		"--tools", "",
+		"--disable-slash-commands",
+		"--permission-mode", "dontAsk",
+		"--no-chrome",
+	}
+}
+
+func isLocalCLIAuthMode(config ai.ProviderConfig) bool {
+	return strings.EqualFold(strings.TrimSpace(config.AuthMode), "local-cli")
+}
+
+func configureClaudeCLILocalAuthCommand(cmd *exec.Cmd, config ai.ProviderConfig, prompt string) (func(), error) {
+	if !isLocalCLIAuthMode(config) {
+		return func() {}, nil
+	}
+
+	workDir, err := os.MkdirTemp("", "gonavi-claude-")
+	if err != nil {
+		return nil, fmt.Errorf("create isolated Claude CLI workspace failed: %w", err)
+	}
+	cmd.Dir = workDir
+	cmd.Stdin = strings.NewReader(prompt)
+	return func() {
+		if removeErr := os.RemoveAll(workDir); removeErr != nil {
+			logger.Warnf("ClaudeCLI 清理临时目录失败：path=%s err=%v", workDir, removeErr)
+		}
+	}, nil
+}
+
+func claudeCLIArgsForLog(args []string) []string {
+	result := append([]string(nil), args...)
+	for i := 0; i < len(result)-1; i++ {
+		if result[i] == "-p" {
+			result[i+1] = "[prompt logged separately]"
+			i++
+		}
+	}
+	return result
+}
+
+func claudeCLIToolNamesForLog(tools []ai.Tool) []string {
+	names := make([]string, 0, len(tools))
+	for _, tool := range tools {
+		name := strings.TrimSpace(tool.Function.Name)
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
 // setEnv 设置 Claude CLI 的环境变量
 func (p *ClaudeCLIProvider) setEnv(cmd *exec.Cmd) error {
 	env, err := buildClaudeCLIEnv(p.config, cmd.Environ(), runtime.GOOS, claudeLookPath, fileExists)
@@ -253,13 +659,23 @@ func (p *ClaudeCLIProvider) setEnv(cmd *exec.Cmd) error {
 }
 
 func buildClaudeCLIEnv(config ai.ProviderConfig, baseEnv []string, goos string, lookPath func(string) (string, error), exists func(string) bool) ([]string, error) {
-	env := append([]string(nil), baseEnv...)
-	if config.BaseURL != "" {
-		env = upsertEnv(env, "ANTHROPIC_BASE_URL", strings.TrimRight(config.BaseURL, "/"))
-	}
-	if config.APIKey != "" {
-		env = upsertEnv(env, "ANTHROPIC_AUTH_TOKEN", config.APIKey)
-		env = upsertEnv(env, "ANTHROPIC_API_KEY", config.APIKey)
+	// The local CLI owns authentication selection. Preserve both its inherited
+	// environment and explicitly configured CLI values so OAuth, API key, and
+	// supported cloud-provider authentication keep working exactly as in Claude.
+	env := MergeProviderCLIEnv(baseEnv, config.CLIEnv)
+	if strings.EqualFold(strings.TrimSpace(config.AuthMode), "local-cli") {
+		for _, key := range claudeCLILocalAuthIsolationEnvKeys {
+			env = removeEnvKeys(env, key)
+			env = upsertEnv(env, key, "1")
+		}
+	} else {
+		if config.BaseURL != "" {
+			env = upsertEnv(env, "ANTHROPIC_BASE_URL", strings.TrimRight(config.BaseURL, "/"))
+		}
+		if config.APIKey != "" {
+			env = upsertEnv(env, "ANTHROPIC_AUTH_TOKEN", config.APIKey)
+			env = upsertEnv(env, "ANTHROPIC_API_KEY", config.APIKey)
+		}
 	}
 
 	gitBashPath, err := resolveClaudeCodeGitBashPath(env, goos, lookPath, exists)
@@ -269,7 +685,7 @@ func buildClaudeCLIEnv(config ai.ProviderConfig, baseEnv []string, goos string, 
 	if gitBashPath != "" {
 		env = upsertEnv(env, "CLAUDE_CODE_GIT_BASH_PATH", gitBashPath)
 	}
-	return env, nil
+	return EnrichCLICommandPATH(env, ""), nil
 }
 
 func resolveClaudeCodeGitBashPath(env []string, goos string, lookPath func(string) (string, error), exists func(string) bool) (string, error) {
@@ -279,17 +695,22 @@ func resolveClaudeCodeGitBashPath(env []string, goos string, lookPath func(strin
 
 	if configured := strings.TrimSpace(envValue(env, "CLAUDE_CODE_GIT_BASH_PATH")); configured != "" {
 		if exists(configured) {
+			if isWindowsWSLBashLauncher(configured) {
+				return "", fmt.Errorf("Claude Code CLI requires Git Bash on Windows, but CLAUDE_CODE_GIT_BASH_PATH points to a WSL launcher: %s", configured)
+			}
 			return configured, nil
 		}
-		return "", fmt.Errorf("Claude Code CLI 在 Windows 下需要 git-bash，但 CLAUDE_CODE_GIT_BASH_PATH 指向的 bash.exe 不存在: %s", configured)
+		return "", fmt.Errorf("Claude Code CLI requires git-bash on Windows, but CLAUDE_CODE_GIT_BASH_PATH points to a missing bash.exe: %s", configured)
 	}
 
-	for _, command := range []string{"bash.exe", "bash"} {
-		if bashPath, err := lookPath(command); err == nil && exists(bashPath) {
-			return bashPath, nil
-		}
+	if detected := detectWindowsGitBashPath(env, lookPath, exists); detected != "" {
+		return detected, nil
 	}
 
+	return "", fmt.Errorf("Claude Code CLI requires git-bash on Windows. Install Git for Windows (https://git-scm.com/downloads/win); if Git is already installed but not on PATH, set CLAUDE_CODE_GIT_BASH_PATH to bash.exe, for example C:\\Program Files\\Git\\bin\\bash.exe")
+}
+
+func detectWindowsGitBashPath(env []string, lookPath func(string) (string, error), exists func(string) bool) string {
 	if gitPath, err := lookPath("git.exe"); err == nil {
 		gitDir := parentWindowsPath(gitPath)
 		for _, candidate := range []string{
@@ -297,18 +718,33 @@ func resolveClaudeCodeGitBashPath(env []string, goos string, lookPath func(strin
 			joinWindowsPath(gitDir, "bash.exe"),
 		} {
 			if candidate != "" && exists(candidate) {
-				return candidate, nil
+				return candidate
 			}
 		}
 	}
 
 	for _, candidate := range windowsGitBashCandidates(env) {
 		if exists(candidate) {
-			return candidate, nil
+			return candidate
 		}
 	}
 
-	return "", fmt.Errorf("Claude Code CLI 在 Windows 下需要 git-bash。请安装 Git for Windows（https://git-scm.com/downloads/win）；如果已安装但未加入 PATH，请设置环境变量 CLAUDE_CODE_GIT_BASH_PATH 指向 bash.exe，例如 C:\\Program Files\\Git\\bin\\bash.exe")
+	for _, command := range []string{"bash.exe", "bash"} {
+		if bashPath, err := lookPath(command); err == nil && exists(bashPath) && !isWindowsWSLBashLauncher(bashPath) {
+			return bashPath
+		}
+	}
+	return ""
+}
+
+func isWindowsWSLBashLauncher(path string) bool {
+	normalized := strings.ToLower(strings.Trim(strings.ReplaceAll(strings.TrimSpace(path), "/", `\`), `"`))
+	if !strings.HasSuffix(normalized, `\bash.exe`) && !strings.HasSuffix(normalized, `\bash`) {
+		return false
+	}
+	return strings.Contains(normalized, `\windows\system32\`) ||
+		strings.Contains(normalized, `\windows\sysnative\`) ||
+		strings.Contains(normalized, `\microsoft\windowsapps\`)
 }
 
 func windowsGitBashCandidates(env []string) []string {
@@ -331,25 +767,62 @@ func windowsGitBashCandidates(env []string) []string {
 	return candidates
 }
 
+// envKeyEqual 报告环境条目的键是否等于 key。Windows 环境变量不区分大小写，
+// 桌面进程的环境块里 PATH 的键是 `Path=`；按字面匹配会读不到原值，导致 PATH
+// 增强后只剩 prepend 目录（chcp/reg/wmic 找不到）。POSIX 保持大小写敏感。
+func envKeyEqual(entry, key string) bool {
+	separator := strings.IndexByte(entry, '=')
+	if separator < 0 {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(entry[:separator], key)
+	}
+	return entry[:separator] == key
+}
+
 func envValue(env []string, key string) string {
-	prefix := key + "="
 	for _, entry := range env {
-		if strings.HasPrefix(entry, prefix) {
-			return strings.TrimPrefix(entry, prefix)
+		if envKeyEqual(entry, key) {
+			return entry[strings.IndexByte(entry, '=')+1:]
 		}
 	}
 	return ""
 }
 
 func upsertEnv(env []string, key, value string) []string {
-	prefix := key + "="
 	for i, entry := range env {
-		if strings.HasPrefix(entry, prefix) {
-			env[i] = prefix + value
+		if envKeyEqual(entry, key) {
+			// 保留原键名：Windows 上 Path= 与 PATH= 等价，就地规范化键名
+			// 对同块内按字面匹配键的消费者是多余的变量。
+			separator := strings.IndexByte(entry, '=')
+			env[i] = entry[:separator+1] + value
 			return env
 		}
 	}
-	return append(env, prefix+value)
+	return append(env, key+"="+value)
+}
+
+func removeEnvKeys(env []string, keys ...string) []string {
+	filtered := make([]string, 0, len(env))
+	for _, entry := range env {
+		separator := strings.IndexByte(entry, '=')
+		entryKey := entry
+		if separator >= 0 {
+			entryKey = entry[:separator]
+		}
+		remove := false
+		for _, key := range keys {
+			if strings.EqualFold(entryKey, key) {
+				remove = true
+				break
+			}
+		}
+		if !remove {
+			filtered = append(filtered, entry)
+		}
+	}
+	return filtered
 }
 
 func fileExists(path string) bool {
@@ -434,7 +907,38 @@ type cliStreamEvent struct {
 		Thinking string `json:"thinking"`
 	} `json:"delta,omitempty"`
 	Result string              `json:"result,omitempty"`
+	Usage  *claudeCLIUsage     `json:"usage,omitempty"`
 	Error  cliStreamEventError `json:"error,omitempty"`
+}
+
+type claudeCLIUsage struct {
+	InputTokens              int  `json:"input_tokens"`
+	OutputTokens             int  `json:"output_tokens"`
+	CacheCreationInputTokens *int `json:"cache_creation_input_tokens,omitempty"`
+	CacheReadInputTokens     *int `json:"cache_read_input_tokens,omitempty"`
+}
+
+func normalizeClaudeCLIUsage(usage *claudeCLIUsage) ai.TokenUsage {
+	if usage == nil {
+		return ai.TokenUsage{}
+	}
+	promptTokens := usage.InputTokens
+	if usage.CacheCreationInputTokens != nil {
+		promptTokens += *usage.CacheCreationInputTokens
+	}
+	if usage.CacheReadInputTokens != nil {
+		promptTokens += *usage.CacheReadInputTokens
+	}
+	result := ai.TokenUsage{
+		PromptTokens:     promptTokens,
+		CompletionTokens: usage.OutputTokens,
+		TotalTokens:      promptTokens + usage.OutputTokens,
+	}
+	if usage.CacheReadInputTokens != nil {
+		cached := *usage.CacheReadInputTokens
+		result.CachedTokens = &cached
+	}
+	return result
 }
 
 type cliStreamEventError struct {
@@ -483,7 +987,7 @@ func extractClaudeCLIEventError(event cliStreamEvent) (string, bool) {
 		return msg, true
 	}
 
-	return "claude CLI 返回未知错误", true
+	return "claude CLI returned an unknown error", true
 }
 
 func isClaudeCLISystemRetryEvent(event cliStreamEvent) bool {
@@ -505,7 +1009,7 @@ func extractClaudeCLISystemRetryError(event cliStreamEvent) (string, bool) {
 	}
 
 	if event.ErrorStatus > 0 {
-		return fmt.Sprintf("claude CLI 鉴权失败 (HTTP %d): %s", event.ErrorStatus, errText), true
+		return fmt.Sprintf("claude CLI authentication failed (HTTP %d): %s", event.ErrorStatus, errText), true
 	}
-	return fmt.Sprintf("claude CLI 鉴权失败: %s", errText), true
+	return fmt.Sprintf("claude CLI authentication failed: %s", errText), true
 }

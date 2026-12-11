@@ -1,15 +1,32 @@
+import { buildTabularClipboardPayload, type DataGridClipboardPayload } from './dataGridClipboardPayload';
+
 export interface SelectedGridCell {
   rowKey: string;
   colName: string;
 }
 
-const normalizeClipboardCellValue = (value: unknown): string => {
+export const canSelectGridCellForClipboard = ({
+  canModifyData,
+  isDisplayedColumn,
+  isWritableColumn,
+}: {
+  canModifyData: boolean;
+  isDisplayedColumn: boolean;
+  isWritableColumn: boolean;
+}): boolean => isDisplayedColumn && (!canModifyData || isWritableColumn);
+
+const normalizeUnsafePlainTextCell = (value: string): string => (
+  value.replace(/\r\n/g, '\n').replace(/[\t\n\r]+/g, ' ').trim()
+);
+
+const normalizeClipboardCellValue = (value: unknown, options: { preserveCellWhitespace?: boolean } = {}): string | null => {
   if (value === null || value === undefined) {
-    return 'NULL';
+    return null;
   }
 
   if (typeof value === 'string') {
-    return value.replace(/\r\n/g, '\n').replace(/[\t\n\r]+/g, ' ').trim();
+    const normalized = value.replace(/\r\n/g, '\n');
+    return options.preserveCellWhitespace ? normalized : normalizeUnsafePlainTextCell(normalized);
   }
 
   if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
@@ -17,10 +34,15 @@ const normalizeClipboardCellValue = (value: unknown): string => {
   }
 
   try {
-    return JSON.stringify(value).replace(/[\t\n\r]+/g, ' ').trim();
+    const text = JSON.stringify(value);
+    if (typeof text === 'string') {
+      return options.preserveCellWhitespace ? text : normalizeUnsafePlainTextCell(text);
+    }
   } catch {
-    return String(value).replace(/[\t\n\r]+/g, ' ').trim();
+    // Fall through to String(value) below.
   }
+  const text = String(value);
+  return options.preserveCellWhitespace ? text : normalizeUnsafePlainTextCell(text);
 };
 
 export const buildSelectedCellClipboardText = ({
@@ -34,8 +56,31 @@ export const buildSelectedCellClipboardText = ({
   columnOrder: string[];
   rowKeyField: string;
 }): string => {
+  const matrix = buildSelectedCellClipboardMatrix({
+    selectedCells,
+    rows,
+    columnOrder,
+    rowKeyField,
+  });
+
+  return buildTabularClipboardPayload({ rows: matrix, preserveCellTypes: true }).plainText;
+};
+
+const buildSelectedCellClipboardMatrix = ({
+  selectedCells,
+  rows,
+  columnOrder,
+  rowKeyField,
+  preserveCellWhitespace = false,
+}: {
+  selectedCells: SelectedGridCell[];
+  rows: Array<Record<string, any>>;
+  columnOrder: string[];
+  rowKeyField: string;
+  preserveCellWhitespace?: boolean;
+}): Array<Array<string | null>> => {
   if (!selectedCells.length || !rows.length || !columnOrder.length || !rowKeyField) {
-    return '';
+    return [];
   }
 
   const selectedRowKeys = new Set(selectedCells.map((cell) => cell.rowKey));
@@ -44,7 +89,7 @@ export const buildSelectedCellClipboardText = ({
   const orderedColumns = columnOrder.filter((columnName) => selectedColumnKeys.has(columnName));
 
   if (!orderedRows.length || !orderedColumns.length) {
-    return '';
+    return [];
   }
 
   const selectedCellKeySet = new Set(selectedCells.map((cell) => `${cell.rowKey}::${cell.colName}`));
@@ -57,9 +102,28 @@ export const buildSelectedCellClipboardText = ({
           if (!selectedCellKeySet.has(`${rowKey}::${columnName}`)) {
             return '';
           }
-          return normalizeClipboardCellValue(row?.[columnName]);
-        })
-        .join('\t');
-    })
-    .join('\n');
+          return normalizeClipboardCellValue(row?.[columnName], { preserveCellWhitespace });
+        });
+    });
+};
+
+export const buildSelectedCellClipboardPayload = ({
+  selectedCells,
+  rows,
+  columnOrder,
+  rowKeyField,
+}: {
+  selectedCells: SelectedGridCell[];
+  rows: Array<Record<string, any>>;
+  columnOrder: string[];
+  rowKeyField: string;
+}): DataGridClipboardPayload => {
+  const matrix = buildSelectedCellClipboardMatrix({
+    selectedCells,
+    rows,
+    columnOrder,
+    rowKeyField,
+    preserveCellWhitespace: true,
+  });
+  return buildTabularClipboardPayload({ rows: matrix, preserveCellTypes: true });
 };

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -11,33 +12,76 @@ import (
 )
 
 func (a *App) resolveConnectionSecrets(config connection.ConnectionConfig) (connection.ConnectionConfig, error) {
+	return a.resolveConnectionSecretsContext(context.Background(), config)
+}
+
+func (a *App) resolveConnectionSecretsContext(ctx context.Context, config connection.ConnectionConfig) (connection.ConnectionConfig, error) {
+	if config.HasResolvedSavedSnapshot() {
+		return config, nil
+	}
 	if strings.TrimSpace(config.ID) == "" {
 		return config, nil
 	}
 
 	repo := newSavedConnectionRepository(a.configDir, a.secretStore)
-	view, err := repo.Find(config.ID)
+	var (
+		view   connection.SavedConnectionView
+		bundle connectionSecretBundle
+		err    error
+	)
+	if strings.TrimSpace(config.ProfileID) != "" {
+		view, bundle, err = repo.loadConnectionProfileSnapshotContext(ctx, config.ID, config.ProfileID)
+	} else {
+		view, bundle, err = repo.loadConnectionSnapshotContext(ctx, config.ID)
+	}
 	if err != nil {
-		if shouldFallbackToInlineConnectionSecrets(config, err) {
-			return config, nil
+		if ctx != nil && ctx.Err() != nil {
+			return config, ctx.Err()
 		}
-		return config, normalizeConnectionSecretResolutionError(config, err)
+		if shouldFallbackToInlineConnectionSecrets(config, err) {
+			base := config
+			if strings.TrimSpace(view.ID) != "" && (a.headlessRuntime || connectionMetadataLooksEmpty(base)) {
+				base = view.Config
+			}
+			resolved := mergeInlineConnectionSecrets(base, config)
+			resolved = preserveOracleRuntimeSchema(resolved, config)
+			resolved.ProfileID = ""
+			if a.headlessRuntime {
+				resolved = resolved.WithResolvedSavedSnapshot()
+			}
+			return resolved, nil
+		}
+		return config, a.normalizeConnectionSecretResolutionError(config, err)
 	}
 
 	base := config
-	if connectionMetadataLooksEmpty(base) {
+	if a.headlessRuntime {
+		// Headless callers resolve a stable saved ID. Always pair the current
+		// metadata with the secret bundle captured under the same lock instead
+		// of trusting a view that may have been read before a concurrent save.
+		base = view.Config
+		if config.QueryTimeout > 0 {
+			base.QueryTimeout = config.QueryTimeout
+		}
+	} else if connectionMetadataLooksEmpty(base) {
 		base = view.Config
 	}
-	bundle, err := repo.loadSecretBundle(view)
-	if err != nil {
-		if shouldFallbackToInlineConnectionSecrets(config, err) {
-			return mergeInlineConnectionSecrets(base, config), nil
-		}
-		return base, normalizeConnectionSecretResolutionError(base, err)
-	}
 	resolved := mergeConnectionSecretBundleIntoConfig(base, bundle)
+	resolved = preserveOracleRuntimeSchema(resolved, config)
 	resolved.ID = view.ID
+	resolved.ProfileID = ""
+	if a.headlessRuntime {
+		resolved = resolved.WithResolvedSavedSnapshot()
+	}
+
 	return resolved, nil
+}
+
+func preserveOracleRuntimeSchema(resolved connection.ConnectionConfig, requested connection.ConnectionConfig) connection.ConnectionConfig {
+	if schema := requested.RuntimeOracleCurrentSchema(); schema != "" {
+		return resolved.WithRuntimeOracleCurrentSchema(schema)
+	}
+	return resolved
 }
 
 func shouldFallbackToInlineConnectionSecrets(config connection.ConnectionConfig, err error) bool {
@@ -54,12 +98,22 @@ func shouldFallbackToInlineConnectionSecrets(config connection.ConnectionConfig,
 func connectionConfigCarriesInlineSecrets(config connection.ConnectionConfig) bool {
 	return strings.TrimSpace(config.Password) != "" ||
 		strings.TrimSpace(config.SSH.Password) != "" ||
+		strings.TrimSpace(config.SSH.KeyPassphrase) != "" ||
 		strings.TrimSpace(config.Proxy.Password) != "" ||
 		strings.TrimSpace(config.HTTPTunnel.Password) != "" ||
 		strings.TrimSpace(config.MySQLReplicaPassword) != "" ||
 		strings.TrimSpace(config.MongoReplicaPassword) != "" ||
+		strings.TrimSpace(config.RedisSentinelPassword) != "" ||
 		strings.TrimSpace(config.URI) != "" ||
-		strings.TrimSpace(config.DSN) != ""
+		strings.TrimSpace(config.DSN) != "" ||
+		strings.TrimSpace(config.JVM.JMX.Password) != "" ||
+		strings.TrimSpace(config.JVM.Endpoint.APIKey) != "" ||
+		strings.TrimSpace(config.JVM.Agent.APIKey) != "" ||
+		strings.TrimSpace(config.JVM.Diagnostic.APIKey) != "" ||
+		func() bool {
+			_, sensitive := partitionConnectionParams(config.ConnectionParams)
+			return strings.TrimSpace(sensitive) != ""
+		}()
 }
 
 func mergeInlineConnectionSecrets(base connection.ConnectionConfig, inline connection.ConnectionConfig) connection.ConnectionConfig {
@@ -69,6 +123,9 @@ func mergeInlineConnectionSecrets(base connection.ConnectionConfig, inline conne
 	}
 	if strings.TrimSpace(inline.SSH.Password) != "" {
 		merged.SSH.Password = inline.SSH.Password
+	}
+	if strings.TrimSpace(inline.SSH.KeyPassphrase) != "" {
+		merged.SSH.KeyPassphrase = inline.SSH.KeyPassphrase
 	}
 	if strings.TrimSpace(inline.Proxy.Password) != "" {
 		merged.Proxy.Password = inline.Proxy.Password
@@ -82,16 +139,37 @@ func mergeInlineConnectionSecrets(base connection.ConnectionConfig, inline conne
 	if strings.TrimSpace(inline.MongoReplicaPassword) != "" {
 		merged.MongoReplicaPassword = inline.MongoReplicaPassword
 	}
+	if strings.TrimSpace(inline.RedisSentinelPassword) != "" {
+		merged.RedisSentinelPassword = inline.RedisSentinelPassword
+	}
 	if strings.TrimSpace(inline.URI) != "" {
 		merged.URI = inline.URI
 	}
 	if strings.TrimSpace(inline.DSN) != "" {
 		merged.DSN = inline.DSN
 	}
+	if strings.TrimSpace(inline.JVM.JMX.Password) != "" {
+		merged.JVM.JMX.Password = inline.JVM.JMX.Password
+	}
+	if strings.TrimSpace(inline.JVM.Endpoint.APIKey) != "" {
+		merged.JVM.Endpoint.APIKey = inline.JVM.Endpoint.APIKey
+	}
+	if strings.TrimSpace(inline.JVM.Agent.APIKey) != "" {
+		merged.JVM.Agent.APIKey = inline.JVM.Agent.APIKey
+	}
+	if strings.TrimSpace(inline.JVM.Diagnostic.APIKey) != "" {
+		merged.JVM.Diagnostic.APIKey = inline.JVM.Diagnostic.APIKey
+	}
+	publicParams, sensitiveParams := partitionConnectionParams(inline.ConnectionParams)
+	if strings.TrimSpace(sensitiveParams) != "" {
+		merged.ConnectionParams = mergeConnectionParams(merged.ConnectionParams, sensitiveParams)
+	} else if strings.TrimSpace(merged.ConnectionParams) == "" {
+		merged.ConnectionParams = publicParams
+	}
 	return merged
 }
 
-func normalizeConnectionSecretResolutionError(config connection.ConnectionConfig, err error) error {
+func (a *App) normalizeConnectionSecretResolutionError(config connection.ConnectionConfig, err error) error {
 	if err == nil {
 		return nil
 	}
@@ -100,11 +178,13 @@ func normalizeConnectionSecretResolutionError(config connection.ConnectionConfig
 	switch {
 	case strings.Contains(lower, "saved connection not found:"):
 		if connectionMetadataLooksEmpty(config) {
-			return fmt.Errorf("未找到已保存连接，可能已被删除，请刷新后重试")
+			return fmt.Errorf("%s", a.appText("connection_modal.secret.error.saved_connection_deleted", nil))
 		}
-		return fmt.Errorf("未找到当前连接对应的已保存密文，请重新填写密码并保存后再试")
+		return fmt.Errorf("%s", a.appText("connection_modal.secret.error.saved_connection_missing", nil))
+	case errors.Is(err, os.ErrNotExist):
+		return fmt.Errorf("%s", a.appText("connection_modal.secret.error.saved_connection_missing", nil))
 	case strings.Contains(lower, "secret store unavailable"):
-		return fmt.Errorf("系统密文存储当前不可用，请检查系统钥匙串或凭据管理器后再试")
+		return fmt.Errorf("%s", a.appText("connection_modal.secret.error.store_unavailable", nil))
 	default:
 		return err
 	}
@@ -129,6 +209,9 @@ func mergeConnectionSecretBundleIntoConfig(config connection.ConnectionConfig, b
 	if strings.TrimSpace(merged.SSH.Password) == "" {
 		merged.SSH.Password = bundle.SSHPassword
 	}
+	if strings.TrimSpace(merged.SSH.KeyPassphrase) == "" {
+		merged.SSH.KeyPassphrase = bundle.SSHKeyPassphrase
+	}
 	if strings.TrimSpace(merged.Proxy.Password) == "" {
 		merged.Proxy.Password = bundle.ProxyPassword
 	}
@@ -141,11 +224,27 @@ func mergeConnectionSecretBundleIntoConfig(config connection.ConnectionConfig, b
 	if strings.TrimSpace(merged.MongoReplicaPassword) == "" {
 		merged.MongoReplicaPassword = bundle.MongoReplicaPassword
 	}
+	if strings.TrimSpace(merged.RedisSentinelPassword) == "" {
+		merged.RedisSentinelPassword = bundle.RedisSentinelPassword
+	}
 	if strings.TrimSpace(merged.URI) == "" {
 		merged.URI = bundle.OpaqueURI
 	}
 	if strings.TrimSpace(merged.DSN) == "" {
 		merged.DSN = bundle.OpaqueDSN
 	}
+	if strings.TrimSpace(merged.JVM.JMX.Password) == "" {
+		merged.JVM.JMX.Password = bundle.JVMJMXPassword
+	}
+	if strings.TrimSpace(merged.JVM.Endpoint.APIKey) == "" {
+		merged.JVM.Endpoint.APIKey = bundle.JVMEndpointAPIKey
+	}
+	if strings.TrimSpace(merged.JVM.Agent.APIKey) == "" {
+		merged.JVM.Agent.APIKey = bundle.JVMAgentAPIKey
+	}
+	if strings.TrimSpace(merged.JVM.Diagnostic.APIKey) == "" {
+		merged.JVM.Diagnostic.APIKey = bundle.JVMDiagnosticAPIKey
+	}
+	merged.ConnectionParams = mergeConnectionParams(merged.ConnectionParams, bundle.SensitiveParams)
 	return merged
 }

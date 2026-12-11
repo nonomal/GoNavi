@@ -1,52 +1,103 @@
 package sync
 
 import (
+	"context"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
 	"GoNavi-Wails/internal/connection"
 	"GoNavi-Wails/internal/db"
 	"GoNavi-Wails/internal/logger"
-	"fmt"
-	"sort"
-	"strings"
-	"time"
 )
 
-// SyncConfig defines the parameters for a synchronization task
-type SyncConfig struct {
-	SourceConfig        connection.ConnectionConfig `json:"sourceConfig"`
-	TargetConfig        connection.ConnectionConfig `json:"targetConfig"`
-	Tables              []string                    `json:"tables"`
-	Content             string                      `json:"content,omitempty"` // "data", "schema", "both"
-	Mode                string                      `json:"mode"`              // "insert_update", "insert_only", "full_overwrite"
-	JobID               string                      `json:"jobId,omitempty"`
-	AutoAddColumns      bool                        `json:"autoAddColumns,omitempty"` // 自动补齐缺失字段
-	TargetTableStrategy string                      `json:"targetTableStrategy,omitempty"`
-	CreateIndexes       bool                        `json:"createIndexes,omitempty"`
-	MongoCollectionName string                      `json:"mongoCollectionName,omitempty"`
-	TableOptions        map[string]TableOptions     `json:"tableOptions,omitempty"`
+const defaultSyncApplyBatchSize = 1000
+
+type appliedChangeCounts struct {
+	Inserts int
+	Updates int
+	Deletes int
+}
+
+func (counts appliedChangeCounts) total() int {
+	return counts.Inserts + counts.Updates + counts.Deletes
+}
+
+func (counts appliedChangeCounts) addToResult(result *SyncResult) {
+	if result == nil {
+		return
+	}
+	result.RowsInserted += counts.Inserts
+	result.RowsUpdated += counts.Updates
+	result.RowsDeleted += counts.Deletes
 }
 
 // SyncResult holds the result of the sync operation
 type SyncResult struct {
-	Success      bool     `json:"success"`
-	Message      string   `json:"message"`
-	Logs         []string `json:"logs"`
-	TablesSynced int      `json:"tablesSynced"`
-	RowsInserted int      `json:"rowsInserted"`
-	RowsUpdated  int      `json:"rowsUpdated"`
-	RowsDeleted  int      `json:"rowsDeleted"`
+	Success        bool     `json:"success"`
+	Message        string   `json:"message"`
+	Logs           []string `json:"logs"`
+	TablesSynced   int      `json:"tablesSynced"`
+	RowsInserted   int      `json:"rowsInserted"`
+	RowsUpdated    int      `json:"rowsUpdated"`
+	RowsDeleted    int      `json:"rowsDeleted"`
+	RowsSkipped    int      `json:"rowsSkipped,omitempty"`
+	Cancelled      bool     `json:"cancelled,omitempty"`
+	OutcomeUnknown bool     `json:"outcomeUnknown,omitempty"`
 }
 
 type SyncEngine struct {
 	reporter Reporter
+	ctx      context.Context
 }
 
 func NewSyncEngine(reporter Reporter) *SyncEngine {
-	return &SyncEngine{reporter: reporter}
+	return &SyncEngine{reporter: reporter, ctx: context.Background()}
 }
 
 // CompareAndSync performs the synchronization
 func (s *SyncEngine) RunSync(config SyncConfig) SyncResult {
+	runner := &SyncEngine{reporter: s.reporter, ctx: context.Background()}
+	return runner.runSync(config)
+}
+
+// RunSyncContext performs synchronization and propagates cancellation to
+// context-aware database drivers. Legacy drivers are still checked between
+// operations and batches.
+func (s *SyncEngine) RunSyncContext(ctx context.Context, config SyncConfig) SyncResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runner := &SyncEngine{reporter: s.reporter, ctx: markSyncDriverContext(ctx)}
+	result := runner.runSync(config)
+	if ctx.Err() != nil && !result.Success {
+		result.Cancelled = true
+		if strings.TrimSpace(result.Message) == "" {
+			result.Message = ctx.Err().Error()
+		}
+	}
+	return result
+}
+
+func (s *SyncEngine) runSync(config SyncConfig) SyncResult {
+	config = normalizeSyncConnectionDatabases(config)
+	config = normalizeMappedSyncTables(config)
 	result := SyncResult{Success: true, Logs: []string{}}
+	batchSize, err := normalizedSyncBatchSize(config.BatchSize)
+	if err != nil {
+		return s.fail(config.JobID, len(config.Tables), result, err.Error())
+	}
+	config.BatchSize = batchSize
+	if err := validateSnapshotRowErrorConfig(config); err != nil {
+		return s.fail(config.JobID, len(config.Tables), result, err.Error())
+	}
+	if err := s.contextError(); err != nil {
+		return s.fail(config.JobID, len(config.Tables), result, err.Error())
+	}
+	if err := validateSyncMappings(config); err != nil {
+		return s.fail(config.JobID, len(config.Tables), result, err.Error())
+	}
 	logger.Infof("开始数据同步：源=%s 目标=%s 表数量=%d", formatConnSummaryForSync(config.SourceConfig), formatConnSummaryForSync(config.TargetConfig), len(config.Tables))
 	if isRedisToMongoKeyspacePair(config) {
 		return s.runRedisToMongoSync(config, result)
@@ -54,9 +105,20 @@ func (s *SyncEngine) RunSync(config SyncConfig) SyncResult {
 	if isMongoToRedisKeyspacePair(config) {
 		return s.runMongoToRedisSync(config, result)
 	}
+	if hasSourceQuery(config) {
+		return s.runSourceQuerySync(config)
+	}
+	if err := ValidateMigrationCapability(config); err != nil {
+		return s.fail(config.JobID, len(config.Tables), result, err.Error())
+	}
 
 	totalTables := len(config.Tables)
-	s.progress(config.JobID, 0, totalTables, "", "开始同步")
+	syncStartedStage := localizedSyncBackendText("data_sync.progress.stage.sync_started", nil)
+	connectingSourceStage := localizedSyncBackendText("data_sync.progress.stage.connecting_source", nil)
+	connectingTargetStage := localizedSyncBackendText("data_sync.progress.stage.connecting_target", nil)
+	tableCompletedStage := localizedSyncBackendText("data_sync.progress.stage.table_completed", nil)
+	syncCompletedStage := localizedSyncBackendText("data_sync.progress.stage.completed", nil)
+	s.progress(config.JobID, 0, totalTables, "", syncStartedStage)
 
 	contentRaw := strings.ToLower(strings.TrimSpace(config.Content))
 	syncSchema := false
@@ -81,6 +143,7 @@ func (s *SyncEngine) RunSync(config SyncConfig) SyncResult {
 	}
 	defaultMode := normalizeSyncMode(config.Mode)
 	strategy := normalizeTargetTableStrategy(config.TargetTableStrategy)
+	schemaChangesAllowed := syncContentAllowsSchemaChanges(config.Content)
 
 	contentLabel := "仅同步数据"
 	if syncSchema && syncData {
@@ -93,7 +156,7 @@ func (s *SyncEngine) RunSync(config SyncConfig) SyncResult {
 	sourceDB, err := newSyncDatabase(config.SourceConfig.Type)
 	if err != nil {
 		logger.Error(err, "初始化源数据库驱动失败：类型=%s", config.SourceConfig.Type)
-		return s.fail(config.JobID, totalTables, result, "初始化源数据库驱动失败: "+err.Error())
+		return s.fail(config.JobID, totalTables, result, localizedSyncBackendDetailText("data_sync.backend.error.init_source_driver_failed", err))
 	}
 	if config.SourceConfig.Type == "custom" {
 		// Custom DB setup would go here if needed
@@ -102,37 +165,119 @@ func (s *SyncEngine) RunSync(config SyncConfig) SyncResult {
 	targetDB, err := newSyncDatabase(config.TargetConfig.Type)
 	if err != nil {
 		logger.Error(err, "初始化目标数据库驱动失败：类型=%s", config.TargetConfig.Type)
-		return s.fail(config.JobID, totalTables, result, "初始化目标数据库驱动失败: "+err.Error())
+		return s.fail(config.JobID, totalTables, result, localizedSyncBackendDetailText("data_sync.backend.error.init_target_driver_failed", err))
 	}
 
 	// Connect Source
 	s.appendLog(config.JobID, &result, "info", fmt.Sprintf("正在连接源数据库: %s...", config.SourceConfig.Host))
-	s.progress(config.JobID, 0, totalTables, "", "连接源数据库")
+	s.progress(config.JobID, 0, totalTables, "", connectingSourceStage)
+	if err := s.contextError(); err != nil {
+		return s.fail(config.JobID, totalTables, result, err.Error())
+	}
 	if err := sourceDB.Connect(config.SourceConfig); err != nil {
 		logger.Error(err, "源数据库连接失败：%s", formatConnSummaryForSync(config.SourceConfig))
-		return s.fail(config.JobID, totalTables, result, "源数据库连接失败: "+err.Error())
+		return s.fail(config.JobID, totalTables, result, localizedSyncBackendDetailText("data_sync.backend.error.connect_source_failed", err))
 	}
 	defer sourceDB.Close()
+	if err := s.contextError(); err != nil {
+		return s.fail(config.JobID, totalTables, result, err.Error())
+	}
+	db.BindMetadataContext(sourceDB, s.context())
+	defer db.ClearMetadataContext(sourceDB)
 
 	// Connect Target
 	s.appendLog(config.JobID, &result, "info", fmt.Sprintf("正在连接目标数据库: %s...", config.TargetConfig.Host))
-	s.progress(config.JobID, 0, totalTables, "", "连接目标数据库")
+	s.progress(config.JobID, 0, totalTables, "", connectingTargetStage)
+	if err := s.contextError(); err != nil {
+		return s.fail(config.JobID, totalTables, result, err.Error())
+	}
 	if err := targetDB.Connect(config.TargetConfig); err != nil {
 		logger.Error(err, "目标数据库连接失败：%s", formatConnSummaryForSync(config.TargetConfig))
-		return s.fail(config.JobID, totalTables, result, "目标数据库连接失败: "+err.Error())
+		return s.fail(config.JobID, totalTables, result, localizedSyncBackendDetailText("data_sync.backend.error.connect_target_failed", err))
 	}
 	defer targetDB.Close()
+	if err := s.contextError(); err != nil {
+		return s.fail(config.JobID, totalTables, result, err.Error())
+	}
+	db.BindMetadataContext(targetDB, s.context())
+	defer db.ClearMetadataContext(targetDB)
 
+	tableFailures := make([]string, 0)
 	for i, tableName := range config.Tables {
+		tableFailure := ""
+		tableCompleted := false
+		markTableFailure := func(message string) {
+			if tableFailure == "" {
+				tableFailure = strings.TrimSpace(message)
+			}
+		}
 		func() {
+			if err := s.contextError(); err != nil {
+				markTableFailure(err.Error())
+				return
+			}
 			tableMode := defaultMode
 			s.appendLog(config.JobID, &result, "info", fmt.Sprintf("正在同步表: %s", tableName))
-			s.progress(config.JobID, i, totalTables, tableName, fmt.Sprintf("同步表(%d/%d)", i+1, totalTables))
-			defer s.progress(config.JobID, i+1, totalTables, tableName, "表处理完成")
+			s.progress(config.JobID, i, totalTables, tableName, localizedSyncBackendText("data_sync.progress.stage.syncing_table", map[string]any{
+				"current": i + 1,
+				"total":   totalTables,
+			}))
+			// Report the completed stage only when the table actually completed: a failed table
+			// reporting "table completed" contradicts the final result and makes the progress bar
+			// claim every table finished.
+			defer func() {
+				if tableFailure == "" {
+					s.progress(config.JobID, i+1, totalTables, tableName, tableCompletedStage)
+				}
+			}()
 
 			plan, cols, targetCols, err := buildSchemaMigrationPlan(config, tableName, sourceDB, targetDB)
 			if err != nil {
-				s.appendLog(config.JobID, &result, "error", fmt.Sprintf("生成迁移计划失败：表=%s 错误=%v", tableName, err))
+				message := fmt.Sprintf("生成迁移计划失败：表=%s 错误=%v", tableName, err)
+				s.appendLog(config.JobID, &result, "error", message)
+				markTableFailure(message)
+				return
+			}
+			if err := s.contextError(); err != nil {
+				markTableFailure(err.Error())
+				return
+			}
+			projection, err := projectionForSyncTable(config, tableName)
+			if err != nil {
+				message := fmt.Sprintf("编译字段映射失败：表=%s 错误=%v", tableName, err)
+				s.appendLog(config.JobID, &result, "error", message)
+				markTableFailure(message)
+				return
+			}
+			opts := TableOptions{Insert: true, Update: true, Delete: false}
+			if config.TableOptions != nil {
+				if configured, ok := config.TableOptions[tableName]; ok {
+					opts = configured
+				}
+			}
+			if syncData && (len(opts.SelectedInsertPKs) > 0 || len(opts.SelectedUpdatePKs) > 0 || len(opts.SelectedDeletePKs) > 0) {
+				keyColumns, keyErr := syncKeyColumnsForTable(config, tableName, cols)
+				if keyErr != nil {
+					message := fmt.Sprintf("解析表 %s 的稳定 key 失败: %v", tableName, keyErr)
+					s.appendLog(config.JobID, &result, "warn", message)
+					markTableFailure(message)
+					return
+				}
+				if len(keyColumns) == 0 {
+					message := fmt.Sprintf("表 %s 未找到主键或映射稳定 key，不能按指定行同步", tableName)
+					s.appendLog(config.JobID, &result, "warn", message)
+					markTableFailure(message)
+					return
+				}
+			}
+			if syncData {
+				if err := validateTableComparisonKeys(config, tableName, plan, cols, opts); err != nil {
+					markTableFailure(err.Error())
+					return
+				}
+			}
+			if err := validateHiveTablePreflight(s.context(), config, targetDB, tableName, plan, cols, targetCols, opts, syncData); err != nil {
+				markTableFailure(err.Error())
 				return
 			}
 			for _, warning := range plan.Warnings {
@@ -144,55 +289,102 @@ func (s *SyncEngine) RunSync(config SyncConfig) SyncResult {
 			if strings.TrimSpace(plan.PlannedAction) != "" {
 				s.appendLog(config.JobID, &result, "info", fmt.Sprintf("  -> %s", plan.PlannedAction))
 			}
+			if !schemaChangesAllowed {
+				if !plan.TargetTableExists && plan.AutoCreate {
+					message := fmt.Sprintf("表 %s 目标表不存在，仅同步数据模式不允许自动创建目标表", tableName)
+					s.appendLog(config.JobID, &result, "warn", message)
+					markTableFailure(message)
+					return
+				}
+				if len(plan.PreDataSQL) > 0 {
+					message := fmt.Sprintf("表 %s 存在结构差异，仅同步数据模式不允许修改目标表结构", tableName)
+					s.appendLog(config.JobID, &result, "warn", message)
+					markTableFailure(message)
+					return
+				}
+			}
+			if schemaChangesAllowed && plan.TargetTableExists {
+				unsupportedDiffs := unsupportedExistingTargetSchemaDiffs(diffColumnStructures(
+					cols,
+					targetCols,
+					resolveMigrationDBType(config.SourceConfig),
+					resolveMigrationDBType(config.TargetConfig),
+				))
+				if len(unsupportedDiffs) > 0 {
+					message := fmt.Sprintf("表 %s 存在当前不支持自动修复的结构差异（%s）；当前仅支持补齐目标缺失字段", tableName, summarizeColumnStructureDiffs(unsupportedDiffs))
+					s.appendLog(config.JobID, &result, "warn", message)
+					markTableFailure(message)
+					return
+				}
+			}
 
 			if !plan.TargetTableExists && !plan.AutoCreate {
-				s.appendLog(config.JobID, &result, "warn", fmt.Sprintf("表 %s 目标表不存在，当前策略不允许自动建表，已跳过", tableName))
+				message := fmt.Sprintf("表 %s 目标表不存在，当前策略不允许自动建表，已跳过", tableName)
+				s.appendLog(config.JobID, &result, "warn", message)
+				markTableFailure(message)
 				return
 			}
 
 			if !plan.TargetTableExists && plan.AutoCreate {
 				s.progress(config.JobID, i, totalTables, tableName, "创建目标表")
 				if len(plan.PreDataSQL) > 0 {
-					if err := executeSQLStatements(targetDB.Exec, plan.PreDataSQL); err != nil {
-						s.appendLog(config.JobID, &result, "error", fmt.Sprintf("预执行建表 SQL 失败：表=%s 错误=%v", tableName, err))
+					if err := executeSyncSQLStatementsContext(s.context(), targetDB, plan.PreDataSQL); err != nil {
+						message := fmt.Sprintf("预执行建表 SQL 失败：表=%s 错误=%v", tableName, err)
+						s.appendLog(config.JobID, &result, "error", message)
+						markTableFailure(message)
 						return
 					}
 				}
-				if strings.TrimSpace(plan.CreateTableSQL) == "" {
-					s.appendLog(config.JobID, &result, "error", fmt.Sprintf("表 %s 自动建表失败：建表 SQL 为空", tableName))
+				if strings.TrimSpace(plan.CreateTableSQL) == "" && len(plan.PreDataSQL) == 0 {
+					message := fmt.Sprintf("表 %s 自动建表失败：建表/建集合 SQL 为空", tableName)
+					s.appendLog(config.JobID, &result, "error", message)
+					markTableFailure(message)
 					return
 				}
-				if _, err := targetDB.Exec(plan.CreateTableSQL); err != nil {
-					s.appendLog(config.JobID, &result, "error", fmt.Sprintf("创建目标表失败：表=%s 错误=%v", tableName, err))
-					return
+				if strings.TrimSpace(plan.CreateTableSQL) != "" {
+					if _, err := execSyncDatabaseContext(s.context(), targetDB, plan.CreateTableSQL); err != nil {
+						message := fmt.Sprintf("创建目标表失败：表=%s 错误=%v", tableName, err)
+						s.appendLog(config.JobID, &result, "error", message)
+						markTableFailure(message)
+						return
+					}
 				}
-				s.appendLog(config.JobID, &result, "info", fmt.Sprintf("目标表创建成功：%s", tableName))
+				s.appendLog(config.JobID, &result, "info", fmt.Sprintf("目标对象创建成功：%s", tableName))
 				targetCols, err = targetDB.GetColumns(plan.TargetSchema, plan.TargetTable)
 				if err != nil {
-					s.appendLog(config.JobID, &result, "error", fmt.Sprintf("创建目标表后获取字段失败：表=%s 错误=%v", tableName, err))
+					message := fmt.Sprintf("创建目标表后获取字段失败：表=%s 错误=%v", tableName, err)
+					s.appendLog(config.JobID, &result, "error", message)
+					markTableFailure(message)
 					return
 				}
 			} else if len(plan.PreDataSQL) > 0 {
 				s.progress(config.JobID, i, totalTables, tableName, "同步表结构")
-				if err := executeSQLStatements(targetDB.Exec, plan.PreDataSQL); err != nil {
-					s.appendLog(config.JobID, &result, "error", fmt.Sprintf("同步表结构失败：表=%s 错误=%v", tableName, err))
+				if err := executeSyncSQLStatementsContext(s.context(), targetDB, plan.PreDataSQL); err != nil {
+					message := fmt.Sprintf("同步表结构失败：表=%s 错误=%v", tableName, err)
+					s.appendLog(config.JobID, &result, "error", message)
+					markTableFailure(message)
 					return
 				}
 				targetCols, err = targetDB.GetColumns(plan.TargetSchema, plan.TargetTable)
 				if err != nil {
-					s.appendLog(config.JobID, &result, "warn", fmt.Sprintf("补字段后刷新目标字段失败：表=%s 错误=%v", tableName, err))
+					message := fmt.Sprintf("补字段后刷新目标字段失败：表=%s 错误=%v", tableName, err)
+					s.appendLog(config.JobID, &result, "error", message)
+					markTableFailure(message)
+					return
 				}
 			}
 
 			if !syncData {
 				if len(plan.PostDataSQL) > 0 {
 					s.progress(config.JobID, i, totalTables, tableName, "创建索引")
-					if err := executeSQLStatements(targetDB.Exec, plan.PostDataSQL); err != nil {
-						s.appendLog(config.JobID, &result, "error", fmt.Sprintf("创建索引失败：表=%s 错误=%v", tableName, err))
+					if err := executeSyncSQLStatementsContext(s.context(), targetDB, plan.PostDataSQL); err != nil {
+						message := fmt.Sprintf("创建索引失败：表=%s 错误=%v", tableName, err)
+						s.appendLog(config.JobID, &result, "error", message)
+						markTableFailure(message)
 						return
 					}
 				}
-				result.TablesSynced++
+				tableCompleted = true
 				return
 			}
 
@@ -201,9 +393,29 @@ func (s *SyncEngine) RunSync(config SyncConfig) SyncResult {
 			targetTable := plan.TargetTable
 			sourceQueryTable, targetQueryTable := plan.SourceQueryTable, plan.TargetQueryTable
 			applyTableName := targetTable
-			switch targetType {
-			case "postgres", "kingbase", "highgo", "vastbase", "sqlserver":
+			if shouldUseQualifiedSyncApplyTable(config.TargetConfig) {
 				applyTableName = targetQueryTable
+			}
+
+			if !hasEffectiveSyncDataOperation(tableMode, opts) {
+				if tableMode == "insert_update" {
+					s.appendLog(config.JobID, &result, "info", fmt.Sprintf("表 %s 未选择数据变更，按无变更处理", tableName))
+					if schemaChangesAllowed && len(plan.PostDataSQL) > 0 {
+						s.progress(config.JobID, i, totalTables, tableName, "创建索引")
+						if err := executeSyncSQLStatementsContext(s.context(), targetDB, plan.PostDataSQL); err != nil {
+							message := fmt.Sprintf("创建索引失败：表=%s 错误=%v", tableName, err)
+							s.appendLog(config.JobID, &result, "error", message)
+							markTableFailure(message)
+							return
+						}
+					}
+					tableCompleted = true
+					return
+				}
+				message := fmt.Sprintf("表 %s 在 %s 模式下未启用有效数据操作，已拒绝执行", tableName, tableMode)
+				s.appendLog(config.JobID, &result, "warn", message)
+				markTableFailure(message)
+				return
 			}
 
 			sourceColsByLower := make(map[string]connection.ColumnDefinition, len(cols))
@@ -214,124 +426,149 @@ func (s *SyncEngine) RunSync(config SyncConfig) SyncResult {
 				sourceColsByLower[strings.ToLower(strings.TrimSpace(col.Name))] = col
 			}
 
-			pkCols := make([]string, 0, 2)
-			for _, col := range cols {
-				if col.Key == "PRI" || col.Key == "PK" {
-					pkCols = append(pkCols, col.Name)
+			pkCols, err := syncKeyColumnsForTable(config, tableName, cols)
+			if err != nil {
+				message := fmt.Sprintf("解析表 %s 的稳定 key 失败: %v", tableName, err)
+				s.appendLog(config.JobID, &result, "warn", message)
+				markTableFailure(message)
+				return
+			}
+			// 无物理主键时差异比对无从谈起：requirePK 只在真的拿到 key 时成立。
+			// 此时若任务允许（ExistingTargetInsertWithoutKey），会走下面的追加分支。
+			requirePK := tableMode == "insert_update" && plan.TargetTableExists && hasEffectiveSyncDataOperation(tableMode, opts) && len(pkCols) > 0
+			hasRowSelection := len(opts.SelectedInsertPKs) > 0 || len(opts.SelectedUpdatePKs) > 0 || len(opts.SelectedDeletePKs) > 0
+			selectionKeyCols := append([]string(nil), pkCols...)
+			if len(selectionKeyCols) > 0 && hasExplicitSyncMappings(config) && (requirePK || hasRowSelection) {
+				for index, sourceKey := range pkCols {
+					mappedKey, ok := projection.TargetColumn(sourceKey)
+					if !ok || strings.TrimSpace(mappedKey) == "" {
+						message := fmt.Sprintf("表 %s 的稳定 key 字段 %s 未映射到目标字段，无法执行同步", tableName, sourceKey)
+						s.appendLog(config.JobID, &result, "warn", message)
+						markTableFailure(message)
+						return
+					}
+					selectionKeyCols[index] = mappedKey
 				}
 			}
-			requirePK := tableMode == "insert_update" && plan.TargetTableExists
 			pkCol := ""
+			targetPKCols := []string(nil)
 			if requirePK {
-				if len(pkCols) == 0 {
-					s.appendLog(config.JobID, &result, "warn", fmt.Sprintf("表 %s 未找到主键，当前模式需要差异对比，已跳过", tableName))
-					return
-				}
-				if len(pkCols) > 1 {
-					s.appendLog(config.JobID, &result, "warn", fmt.Sprintf("表 %s 为复合主键（%s），当前暂不支持差异同步", tableName, strings.Join(pkCols, ",")))
-					return
-				}
 				pkCol = pkCols[0]
+				targetPKCols = selectionKeyCols
 			}
 
-			opts := TableOptions{Insert: true, Update: true, Delete: false}
-			if config.TableOptions != nil {
-				if t, ok := config.TableOptions[tableName]; ok {
-					opts = t
+			if handled, inserted, err := s.tryApplyDirectImportInPages(config, &result, i, totalTables, tableName, sourceDB, targetDB, plan, cols, targetCols, opts, sourceType, targetType, applyTableName); handled {
+				result.RowsInserted += inserted
+				if err != nil {
+					logger.Error(err, "分页流式导入失败：表=%s", tableName)
+					message := fmt.Sprintf("分页流式导入失败: %v", err)
+					s.appendLog(config.JobID, &result, "error", "  -> "+message)
+					markTableFailure(message)
+					return
 				}
-			}
-			if !opts.Insert && !opts.Update && !opts.Delete {
-				s.appendLog(config.JobID, &result, "info", fmt.Sprintf("表 %s 未勾选任何操作，已跳过", tableName))
+				if inserted > 0 {
+					s.appendLog(config.JobID, &result, "info", fmt.Sprintf("  -> 分页流式导入完成：插入=%d 行", inserted))
+				} else {
+					s.appendLog(config.JobID, &result, "info", "  -> 源表无可导入数据")
+				}
+				if schemaChangesAllowed && len(plan.PostDataSQL) > 0 {
+					s.progress(config.JobID, i, totalTables, tableName, "创建索引")
+					if err := executeSyncSQLStatementsContext(s.context(), targetDB, plan.PostDataSQL); err != nil {
+						message := fmt.Sprintf("创建索引失败：表=%s 错误=%v", tableName, err)
+						s.appendLog(config.JobID, &result, "error", message)
+						markTableFailure(message)
+						return
+					}
+				}
+				tableCompleted = true
 				return
+			}
+
+			if len(targetPKCols) == 1 {
+				if handled, counts, err := s.tryApplyDiffInPages(config, &result, i, totalTables, tableName, sourceDB, targetDB, plan, cols, targetCols, opts, sourceType, targetType, applyTableName, pkCol); handled {
+					result.RowsInserted += counts.Inserts
+					result.RowsUpdated += counts.Updates
+					result.RowsDeleted += counts.Deletes
+					if err != nil {
+						logger.Error(err, "分页差异同步失败：表=%s", tableName)
+						message := fmt.Sprintf("分页差异同步失败: %v", err)
+						s.appendLog(config.JobID, &result, "error", "  -> "+message)
+						markTableFailure(message)
+						return
+					}
+					if counts.Inserts > 0 || counts.Updates > 0 || counts.Deletes > 0 {
+						s.appendLog(config.JobID, &result, "info", fmt.Sprintf("  -> 分页差异同步完成：插入=%d 更新=%d 删除=%d", counts.Inserts, counts.Updates, counts.Deletes))
+					} else {
+						s.appendLog(config.JobID, &result, "info", "  -> 数据一致，无需变更.")
+					}
+					if schemaChangesAllowed && len(plan.PostDataSQL) > 0 {
+						s.progress(config.JobID, i, totalTables, tableName, "创建索引")
+						if err := executeSyncSQLStatementsContext(s.context(), targetDB, plan.PostDataSQL); err != nil {
+							message := fmt.Sprintf("创建索引失败：表=%s 错误=%v", tableName, err)
+							s.appendLog(config.JobID, &result, "error", message)
+							markTableFailure(message)
+							return
+						}
+					}
+					tableCompleted = true
+					return
+				}
 			}
 
 			s.progress(config.JobID, i, totalTables, tableName, "读取源表数据")
-			sourceRows, _, err := sourceDB.Query(fmt.Sprintf("SELECT * FROM %s", quoteQualifiedIdentByType(sourceType, sourceQueryTable)))
+			sourceRows, _, err := querySyncSourceTableSnapshotContext(s.context(), config, sourceDB, sourceType, sourceQueryTable, cols)
 			if err != nil {
 				logger.Error(err, "读取源表失败：表=%s", tableName)
-				s.appendLog(config.JobID, &result, "error", fmt.Sprintf("读取源表 %s 失败: %v", tableName, err))
+				message := fmt.Sprintf("读取源表 %s 失败: %v", tableName, err)
+				s.appendLog(config.JobID, &result, "error", message)
+				markTableFailure(message)
 				return
+			}
+			if hasExplicitSyncMappings(config) {
+				var skipped int
+				sourceRows, skipped, err = projectSnapshotRowsWithPolicy(s.context(), config, tableName, projection, sourceRows)
+				if err != nil {
+					message := fmt.Sprintf("字段映射失败：表=%s 错误=%v", tableName, err)
+					s.appendLog(config.JobID, &result, "error", message)
+					markTableFailure(message)
+					return
+				}
+				result.RowsSkipped += skipped
 			}
 
 			var inserts []map[string]interface{}
 			var updates []connection.UpdateRow
 			var deletes []map[string]interface{}
 
-			if tableMode == "insert_update" && plan.TargetTableExists {
+			if requirePK {
 				s.progress(config.JobID, i, totalTables, tableName, "读取目标表数据")
-				targetRows, _, err := targetDB.Query(fmt.Sprintf("SELECT * FROM %s", quoteQualifiedIdentByType(targetType, targetQueryTable)))
+				targetRows, _, err := querySyncTableSnapshotContext(s.context(), targetDB, targetType, targetQueryTable, targetCols)
 				if err != nil {
 					logger.Error(err, "读取目标表失败：表=%s", tableName)
-					s.appendLog(config.JobID, &result, "error", fmt.Sprintf("读取目标表 %s 失败: %v", tableName, err))
+					message := fmt.Sprintf("读取目标表 %s 失败: %v", tableName, err)
+					s.appendLog(config.JobID, &result, "error", message)
+					markTableFailure(message)
 					return
 				}
 
+				if err := validateHiveComparisonRows(config, targetPKCols, sourceRows, targetRows, targetCols); err != nil {
+					markTableFailure(err.Error())
+					return
+				}
 				s.progress(config.JobID, i, totalTables, tableName, "对比差异")
-				targetMap := make(map[string]map[string]interface{}, len(targetRows))
-				for _, row := range targetRows {
-					if row[pkCol] == nil {
-						continue
-					}
-					pkVal := fmt.Sprintf("%v", row[pkCol])
-					if strings.TrimSpace(pkVal) == "" || pkVal == "<nil>" {
-						continue
-					}
-					targetMap[pkVal] = row
+				inserts, updates, deletes, _, err = diffSyncRowsByKeys(config, targetCols, targetPKCols, sourceRows, targetRows)
+				if err != nil {
+					markTableFailure(err.Error())
+					return
 				}
-				sourcePKSet := make(map[string]struct{}, len(sourceRows))
-				for _, sRow := range sourceRows {
-					if sRow[pkCol] == nil {
-						continue
-					}
-					pkVal := fmt.Sprintf("%v", sRow[pkCol])
-					if strings.TrimSpace(pkVal) == "" || pkVal == "<nil>" {
-						continue
-					}
-					sourcePKSet[pkVal] = struct{}{}
-					if tRow, exists := targetMap[pkVal]; exists {
-						changes := make(map[string]interface{})
-						for k, v := range sRow {
-							if fmt.Sprintf("%v", v) != fmt.Sprintf("%v", tRow[k]) {
-								changes[k] = v
-							}
-						}
-						if len(changes) > 0 {
-							updates = append(updates, connection.UpdateRow{Keys: map[string]interface{}{pkCol: sRow[pkCol]}, Values: changes})
-						}
-					} else {
-						inserts = append(inserts, sRow)
-					}
-				}
-				if opts.Delete {
-					for pkStr, row := range targetMap {
-						if _, ok := sourcePKSet[pkStr]; ok {
-							continue
-						}
-						deletes = append(deletes, map[string]interface{}{pkCol: row[pkCol]})
-					}
-				}
-				inserts = filterRowsByPKSelection(pkCol, inserts, opts.Insert, opts.SelectedInsertPKs)
-				updates = filterUpdatesByPKSelection(pkCol, updates, opts.Update, opts.SelectedUpdatePKs)
-				deletes = filterRowsByPKSelection(pkCol, deletes, opts.Delete, opts.SelectedDeletePKs)
+				inserts = filterRowsByKeySelection(targetPKCols, inserts, opts.Insert, opts.SelectedInsertPKs)
+				updates = filterUpdatesByKeySelection(targetPKCols, updates, opts.Update, opts.SelectedUpdatePKs)
+				deletes = filterRowsByKeySelection(targetPKCols, deletes, opts.Delete, opts.SelectedDeletePKs)
 			} else {
-				inserts = sourceRows
-				if !opts.Insert {
-					inserts = nil
+				if config.ExistingTargetInsertWithoutKey && tableMode == "insert_update" && plan.TargetTableExists && len(pkCols) == 0 {
+					s.appendLog(config.JobID, &result, "warn", fmt.Sprintf("  -> 表 %s 源表无物理主键，无法差异比对，已按任务策略降级为追加写入（仅插入）", tableName))
 				}
-				if tableMode == "full_overwrite" && plan.TargetTableExists {
-					s.appendLog(config.JobID, &result, "warn", fmt.Sprintf("  -> 全量覆盖模式：即将清空目标表 %s", tableName))
-					s.progress(config.JobID, i, totalTables, tableName, "清空目标表")
-					clearSQL := ""
-					if targetType == "mysql" {
-						clearSQL = fmt.Sprintf("TRUNCATE TABLE %s", quoteQualifiedIdentByType(targetType, targetQueryTable))
-					} else {
-						clearSQL = fmt.Sprintf("DELETE FROM %s", quoteQualifiedIdentByType(targetType, targetQueryTable))
-					}
-					if _, err := targetDB.Exec(clearSQL); err != nil {
-						s.appendLog(config.JobID, &result, "error", fmt.Sprintf("  -> 清空目标表失败: %v", err))
-						return
-					}
-				}
+				inserts = filterRowsByKeySelection(selectionKeyCols, sourceRows, opts.Insert, opts.SelectedInsertPKs)
 			}
 
 			changeSet := connection.ChangeSet{Inserts: inserts, Updates: updates, Deletes: deletes}
@@ -340,27 +577,28 @@ func (s *SyncEngine) RunSync(config SyncConfig) SyncResult {
 			if len(targetColsResolved) == 0 {
 				targetColsResolved, err = targetDB.GetColumns(plan.TargetSchema, plan.TargetTable)
 				if err != nil {
-					s.appendLog(config.JobID, &result, "warn", fmt.Sprintf("  -> 获取目标表字段失败，已跳过字段一致性检查: %v", err))
+					message := fmt.Sprintf("获取目标表字段失败: %v", err)
+					s.appendLog(config.JobID, &result, "error", "  -> "+message)
+					markTableFailure(message)
+					return
 				}
 			}
 			if len(targetColsResolved) > 0 {
-				targetColSet := make(map[string]struct{}, len(targetColsResolved))
-				for _, c := range targetColsResolved {
-					name := strings.ToLower(strings.TrimSpace(c.Name))
-					if name == "" {
-						continue
-					}
-					targetColSet[name] = struct{}{}
-				}
-				requiredCols := collectRequiredColumns(changeSet.Inserts, changeSet.Updates)
-				missing := make([]string, 0)
-				for lower, original := range requiredCols {
-					if _, ok := targetColSet[lower]; !ok {
-						missing = append(missing, original)
-					}
-				}
-				sort.Strings(missing)
+				writableColSet := buildWritableTargetColumnSet(targetColsResolved)
+				missing := missingChangeSetColumns(changeSet, targetColsResolved)
 				if len(missing) > 0 {
+					if hasExplicitSyncMappings(config) {
+						message := fmt.Sprintf("映射目标表缺少字段：%s", strings.Join(missing, ", "))
+						s.appendLog(config.JobID, &result, "warn", "  -> "+message)
+						markTableFailure(message)
+						return
+					}
+					if config.AutoAddColumns && !schemaChangesAllowed {
+						message := fmt.Sprintf("目标表缺少字段，仅同步数据模式不允许自动补齐：%s", strings.Join(missing, ", "))
+						s.appendLog(config.JobID, &result, "warn", "  -> "+message)
+						markTableFailure(message)
+						return
+					}
 					if config.AutoAddColumns && supportsAutoAddColumnsForPair(sourceType, targetType) {
 						s.appendLog(config.JobID, &result, "warn", fmt.Sprintf("  -> 目标表缺少字段 %d 个，开始自动补齐: %s", len(missing), strings.Join(missing, ", ")))
 						added := 0
@@ -368,61 +606,106 @@ func (s *SyncEngine) RunSync(config SyncConfig) SyncResult {
 							colLower := strings.ToLower(strings.TrimSpace(colName))
 							srcCol, ok := sourceColsByLower[colLower]
 							if !ok {
+								message := fmt.Sprintf("自动补字段失败：未找到源字段元数据，字段=%s", colName)
+								s.appendLog(config.JobID, &result, "error", "  -> "+message)
+								markTableFailure(message)
 								continue
 							}
-							alterSQL, err := buildAddColumnSQLForPair(sourceType, targetType, targetQueryTable, srcCol)
+							alterSQL, alterWarnings, err := buildAddColumnSQLForPair(sourceType, targetType, targetQueryTable, srcCol, plan.characterLengthTarget)
 							if err != nil {
-								s.appendLog(config.JobID, &result, "error", fmt.Sprintf("  -> 自动补字段失败：字段=%s 错误=%v", colName, err))
+								message := fmt.Sprintf("自动补字段失败：字段=%s 错误=%v", colName, err)
+								s.appendLog(config.JobID, &result, "error", "  -> "+message)
+								markTableFailure(message)
 								continue
 							}
-							if _, err := targetDB.Exec(alterSQL); err != nil {
-								s.appendLog(config.JobID, &result, "error", fmt.Sprintf("  -> 自动补字段失败：字段=%s 错误=%v", colName, err))
+							for _, warning := range alterWarnings {
+								s.appendLog(config.JobID, &result, "warn", "  -> "+warning)
+							}
+							if warning := relaxedNotNullAddColumnWarning(srcCol); warning != "" {
+								s.appendLog(config.JobID, &result, "warn", "  -> "+warning)
+							}
+							if _, err := execSyncDatabaseContext(s.context(), targetDB, alterSQL); err != nil {
+								message := fmt.Sprintf("自动补字段失败：字段=%s 错误=%v", colName, err)
+								s.appendLog(config.JobID, &result, "error", "  -> "+message)
+								markTableFailure(message)
 								continue
 							}
 							added++
-							targetColSet[colLower] = struct{}{}
+							writableColSet[colLower] = struct{}{}
 						}
 						s.appendLog(config.JobID, &result, "info", fmt.Sprintf("  -> 自动补字段完成：成功=%d 失败=%d", added, len(missing)-added))
 					} else {
 						s.appendLog(config.JobID, &result, "warn", fmt.Sprintf("  -> 目标表缺少字段 %d 个（未开启自动补齐），将自动忽略：%s", len(missing), strings.Join(missing, ", ")))
 					}
-					changeSet.Inserts = filterInsertRows(changeSet.Inserts, targetColSet)
-					changeSet.Updates = filterUpdateRows(changeSet.Updates, targetColSet)
+				}
+				// 补列完成后只过滤一次，保留成功新增普通列的源值。
+				changeSet.Inserts = filterInsertRows(changeSet.Inserts, writableColSet)
+				changeSet.Updates = filterUpdateRows(changeSet.Updates, writableColSet)
+			}
+			if tableFailure != "" {
+				return
+			}
+
+			hasChanges := len(changeSet.Inserts) > 0 || len(changeSet.Updates) > 0 || len(changeSet.Deletes) > 0
+			applier, err := snapshotTargetApplier(s.context(), config, targetDB, targetQueryTable, targetColsResolved, changeSet)
+			if err != nil {
+				markTableFailure(err.Error())
+				return
+			}
+
+			if tableMode == "full_overwrite" && plan.TargetTableExists {
+				s.appendLog(config.JobID, &result, "warn", fmt.Sprintf("  -> 全量覆盖模式：即将清空目标表 %s", tableName))
+				s.progress(config.JobID, i, totalTables, tableName, "清空目标表")
+				if err := clearSyncTargetContext(s.context(), targetDB, targetType, targetQueryTable); err != nil {
+					message := fmt.Sprintf("清空目标表失败: %v", err)
+					s.appendLog(config.JobID, &result, "error", "  -> "+message)
+					markTableFailure(message)
+					return
 				}
 			}
 
 			s.progress(config.JobID, i, totalTables, tableName, "应用变更")
-			if len(changeSet.Inserts) > 0 || len(changeSet.Updates) > 0 || len(changeSet.Deletes) > 0 {
+			if hasChanges {
 				s.appendLog(config.JobID, &result, "info", fmt.Sprintf("  -> 需插入: %d 行, 需更新: %d 行, 需删除: %d 行", len(changeSet.Inserts), len(changeSet.Updates), len(changeSet.Deletes)))
-				if applier, ok := targetDB.(db.BatchApplier); ok {
-					if err := applier.ApplyChanges(applyTableName, changeSet); err != nil {
-						s.appendLog(config.JobID, &result, "error", fmt.Sprintf("  -> 应用变更失败: %v", err))
-						return
-					}
-					result.RowsInserted += len(changeSet.Inserts)
-					result.RowsUpdated += len(changeSet.Updates)
-					result.RowsDeleted += len(changeSet.Deletes)
-				} else {
-					s.appendLog(config.JobID, &result, "warn", "  -> 目标驱动不支持应用数据变更 (ApplyChanges).")
+				applied, err := s.applySnapshotChanges(config, &result, tableName, applyTableName, applier, changeSet, 0)
+				applied.addToResult(&result)
+				if err != nil {
+					message := fmt.Sprintf("应用变更失败: %v", err)
+					s.appendLog(config.JobID, &result, "error", "  -> "+message)
+					markTableFailure(message)
 					return
 				}
 			} else {
 				s.appendLog(config.JobID, &result, "info", "  -> 数据一致，无需变更.")
 			}
 
-			if len(plan.PostDataSQL) > 0 {
+			if schemaChangesAllowed && len(plan.PostDataSQL) > 0 {
 				s.progress(config.JobID, i, totalTables, tableName, "创建索引")
-				if err := executeSQLStatements(targetDB.Exec, plan.PostDataSQL); err != nil {
-					s.appendLog(config.JobID, &result, "error", fmt.Sprintf("创建索引失败：表=%s 错误=%v", tableName, err))
+				if err := executeSyncSQLStatementsContext(s.context(), targetDB, plan.PostDataSQL); err != nil {
+					message := fmt.Sprintf("创建索引失败：表=%s 错误=%v", tableName, err)
+					s.appendLog(config.JobID, &result, "error", message)
+					markTableFailure(message)
 					return
 				}
 			}
 
-			result.TablesSynced++
+			tableCompleted = true
 		}()
+		if err := s.contextError(); err != nil {
+			return s.fail(config.JobID, totalTables, result, err.Error())
+		}
+		if tableFailure != "" {
+			tableFailures = append(tableFailures, fmt.Sprintf("%s: %s", tableName, tableFailure))
+		} else if tableCompleted {
+			result.TablesSynced++
+		}
 	}
 
-	s.progress(config.JobID, totalTables, totalTables, "", "同步完成")
+	if len(tableFailures) > 0 {
+		message := fmt.Sprintf("数据同步未全部完成：成功 %d/%d 个表，失败 %d 个；%s", result.TablesSynced, totalTables, len(tableFailures), strings.Join(tableFailures, "；"))
+		return s.fail(config.JobID, totalTables, result, message)
+	}
+	s.progress(config.JobID, totalTables, totalTables, "", syncCompletedStage)
 	return result
 }
 
@@ -485,10 +768,104 @@ func (s *SyncEngine) progress(jobID string, current, total int, table string, st
 
 func (s *SyncEngine) fail(jobID string, totalTables int, res SyncResult, msg string) SyncResult {
 	res.Success = false
+	if err := s.contextError(); err != nil {
+		res.Cancelled = true
+		msg = err.Error()
+	}
 	res.Message = msg
 	s.appendLog(jobID, &res, "error", "致命错误: "+msg)
-	s.progress(jobID, res.TablesSynced, totalTables, "", "同步失败")
+	s.progress(jobID, res.TablesSynced, totalTables, "", localizedSyncBackendText("data_sync.progress.stage.failed", nil))
 	return res
+}
+
+func (s *SyncEngine) applyChangesInBatches(jobID string, res *SyncResult, tableName string, applier db.BatchApplier, changes connection.ChangeSet, batchSize int) (appliedChangeCounts, error) {
+	applied := appliedChangeCounts{}
+	if normalized, err := normalizedSyncBatchSize(batchSize); err == nil {
+		batchSize = normalized
+	} else {
+		return applied, err
+	}
+	batches := splitChangeSetBatches(changes, batchSize)
+	if len(batches) == 0 {
+		return applied, nil
+	}
+	if len(batches) > 1 {
+		s.appendLog(jobID, res, "info", fmt.Sprintf("  -> 大批量变更将拆分为 %d 批提交（每批最多 %d 行）", len(batches), batchSize))
+	}
+	for idx, batch := range batches {
+		if err := s.contextError(); err != nil {
+			return applied, err
+		}
+		if len(batches) > 1 {
+			s.appendLog(jobID, res, "info", fmt.Sprintf("  -> 提交批次 %d/%d：插入=%d 更新=%d 删除=%d",
+				idx+1, len(batches), len(batch.Inserts), len(batch.Updates), len(batch.Deletes)))
+		}
+		if err := applySyncChangesContext(s.context(), applier, tableName, batch); err != nil {
+			if db.IsWriteOutcomeUnknown(err) {
+				res.OutcomeUnknown = true
+			}
+			if len(batches) > 1 {
+				if applied.total() > 0 {
+					return applied, fmt.Errorf(
+						"批次 %d/%d 失败（此前已确认完整提交：插入=%d 更新=%d 删除=%d；目标驱动若不支持原子提交，失败批次可能部分落库）: %w",
+						idx+1, len(batches), applied.Inserts, applied.Updates, applied.Deletes, err,
+					)
+				}
+				return applied, fmt.Errorf("批次 %d/%d 失败（目标驱动若不支持原子提交，失败批次可能部分落库）: %w", idx+1, len(batches), err)
+			}
+			return applied, fmt.Errorf("数据批次失败（目标驱动若不支持原子提交，失败批次可能部分落库）: %w", err)
+		}
+		applied.Inserts += len(batch.Inserts)
+		applied.Updates += len(batch.Updates)
+		applied.Deletes += len(batch.Deletes)
+	}
+	return applied, nil
+}
+
+func splitChangeSetBatches(changes connection.ChangeSet, batchSize int) []connection.ChangeSet {
+	if batchSize <= 0 {
+		batchSize = defaultSyncApplyBatchSize
+	}
+	total := len(changes.Deletes) + len(changes.Updates) + len(changes.Inserts)
+	if total == 0 {
+		return nil
+	}
+
+	batches := make([]connection.ChangeSet, 0, int(math.Ceil(float64(total)/float64(batchSize))))
+	current := connection.ChangeSet{LocatorStrategy: changes.LocatorStrategy}
+	currentSize := 0
+	flush := func() {
+		if currentSize == 0 {
+			return
+		}
+		batches = append(batches, current)
+		current = connection.ChangeSet{LocatorStrategy: changes.LocatorStrategy}
+		currentSize = 0
+	}
+
+	for _, row := range changes.Deletes {
+		if currentSize >= batchSize {
+			flush()
+		}
+		current.Deletes = append(current.Deletes, row)
+		currentSize++
+	}
+	for _, row := range changes.Updates {
+		if currentSize >= batchSize {
+			flush()
+		}
+		current.Updates = append(current.Updates, row)
+		currentSize++
+	}
+	for _, row := range changes.Inserts {
+		if currentSize >= batchSize {
+			flush()
+		}
+		current.Inserts = append(current.Inserts, row)
+		currentSize++
+	}
+	flush()
+	return batches
 }
 
 func (s *SyncEngine) execDDLStatements(jobID string, res *SyncResult, database db.Database, tableName string, stage string, statements []string) error {
@@ -497,7 +874,7 @@ func (s *SyncEngine) execDDLStatements(jobID string, res *SyncResult, database d
 		if sqlText == "" {
 			continue
 		}
-		if _, err := database.Exec(sqlText); err != nil {
+		if _, err := execSyncDatabaseContext(s.context(), database, sqlText); err != nil {
 			return fmt.Errorf("%s失败: %w", stage, err)
 		}
 		s.appendLog(jobID, res, "info", fmt.Sprintf("表 %s %s成功：%s", tableName, stage, shortenSyncSQL(sqlText)))

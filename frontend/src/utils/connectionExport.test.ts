@@ -1,14 +1,20 @@
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
+import { setCurrentLanguage, t } from '../i18n';
 import {
   detectConnectionImportKind,
   isConnectionPackagePasswordRequiredError,
   isConnectionPackageExportCanceled,
   resolveConnectionPackageExportResult,
   normalizeConnectionPackagePassword,
+  parseConnectionsExcelImportEnvelope,
 } from './connectionExport';
 
 describe('connectionExport', () => {
+  beforeEach(() => {
+    setCurrentLanguage('en-US');
+  });
+
   it('detects v2 app-managed packages', () => {
     expect(detectConnectionImportKind(JSON.stringify({
       v: 2,
@@ -88,6 +94,45 @@ describe('connectionExport', () => {
     ]))).toBe('legacy-json');
   });
 
+  it('detects Navicat NCX xml exports', () => {
+    expect(detectConnectionImportKind(`<?xml version="1.0" encoding="UTF-8"?>
+<Connections>
+  <Connection ConnType="MYSQL" ConnectionName="Local MySQL" Host="127.0.0.1" Port="3306" UserName="root" Password="ABCD" SavePassword="true" />
+</Connections>`)).toBe('navicat-ncx');
+  });
+
+  it('detects DBeaver data-sources.json exports', () => {
+    expect(detectConnectionImportKind(JSON.stringify({
+      connections: {
+        'mysql8-1': {
+          provider: 'mysql',
+          driver: 'mysql8',
+          name: 'Prod MySQL',
+          configuration: {
+            host: '127.0.0.1',
+            port: '3306',
+          },
+        },
+      },
+    }))).toBe('dbeaver-json');
+  });
+
+  it('detects DataGrip dataSources.xml exports', () => {
+    expect(detectConnectionImportKind(`<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="DataSourceManagerImpl">
+    <data-source source="LOCAL" name="Prod PG">
+      <driver-ref>postgresql</driver-ref>
+      <jdbc-url>jdbc:postgresql://127.0.0.1:5432/app</jdbc-url>
+    </data-source>
+  </component>
+</project>`)).toBe('datagrip-xml');
+  });
+
+  it('mentions Navicat NCX in unsupported import format guidance', () => {
+    expect(t('app.connection_package.message.unsupported_file_format', undefined, 'zh-CN')).toContain('Navicat NCX');
+  });
+
   it('returns invalid for malformed or unsupported content', () => {
     expect(detectConnectionImportKind('{not-json}')).toBe('invalid');
     expect(detectConnectionImportKind(JSON.stringify({
@@ -135,6 +180,15 @@ describe('connectionExport', () => {
     expect(isConnectionPackageExportCanceled(undefined)).toBe(false);
   });
 
+  it('parses excel import envelopes from the unified import entry', () => {
+    expect(parseConnectionsExcelImportEnvelope('not-json')).toBeNull();
+    expect(parseConnectionsExcelImportEnvelope(JSON.stringify({ connections: [] }))).toBeNull();
+    expect(parseConnectionsExcelImportEnvelope(JSON.stringify({
+      gonaviExcelImport: true,
+      result: { connections: [{ id: 'conn-1' }] },
+    }))).toEqual({ connections: [{ id: 'conn-1' }] });
+  });
+
   it('maps export results to dialog state transitions', () => {
     const staleDialog = {
       open: true,
@@ -144,13 +198,14 @@ describe('connectionExport', () => {
       password: '  secret-pass  ',
       error: '上一次失败',
       confirmLoading: false,
+      selectedConnectionIds: ['conn-1'],
     };
 
     const canceledResult = resolveConnectionPackageExportResult(staleDialog, { success: false, message: '已取消' });
     expect(canceledResult.kind).toBe('canceled');
     if (canceledResult.kind === 'canceled') {
       expect(typeof canceledResult.nextDialog).toBe('function');
-      expect((canceledResult.nextDialog as (current: typeof staleDialog) => typeof staleDialog)({
+      expect(canceledResult.nextDialog({
         open: false,
         mode: 'export',
         includeSecrets: true,
@@ -158,6 +213,7 @@ describe('connectionExport', () => {
         password: 'secret-pass',
         error: '更新后的错误',
         confirmLoading: true,
+        selectedConnectionIds: ['conn-1'],
       })).toEqual({
         open: false,
         mode: 'export',
@@ -166,6 +222,7 @@ describe('connectionExport', () => {
         password: 'secret-pass',
         error: '',
         confirmLoading: false,
+        selectedConnectionIds: ['conn-1'],
       });
     }
 
@@ -175,12 +232,12 @@ describe('connectionExport', () => {
 
     expect(resolveConnectionPackageExportResult(staleDialog, { success: false, message: '磁盘已满' })).toEqual({
       kind: 'failed',
-      error: '磁盘已满',
+      error: 'Export failed: 磁盘已满',
     });
 
     expect(resolveConnectionPackageExportResult(staleDialog, undefined)).toEqual({
       kind: 'failed',
-      error: '导出失败',
+      error: 'Export failed',
     });
   });
 });

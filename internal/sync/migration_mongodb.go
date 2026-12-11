@@ -30,23 +30,25 @@ func buildTabularToMongoPlan(config SyncConfig, tableName string, sourceDB db.Da
 	plan := SchemaMigrationPlan{}
 	sourceType := resolveMigrationDBType(config.SourceConfig)
 	targetType := resolveMigrationDBType(config.TargetConfig)
-	plan.SourceSchema, plan.SourceTable = normalizeSchemaAndTable(sourceType, config.SourceConfig.Database, tableName)
-	plan.TargetSchema, plan.TargetTable = normalizeSchemaAndTable(targetType, config.TargetConfig.Database, tableName)
+	plan.SourceSchema, plan.SourceTable = normalizeSyncSourceSchemaAndTable(config, tableName)
+	plan.TargetSchema, plan.TargetTable = normalizeSyncTargetSchemaAndTable(config, tableName)
 	plan.SourceQueryTable = qualifiedNameForQuery(sourceType, plan.SourceSchema, plan.SourceTable, tableName)
-	plan.TargetQueryTable = qualifiedNameForQuery(targetType, plan.TargetSchema, plan.TargetTable, tableName)
+	plan.TargetQueryTable = qualifiedTargetNameForQuery(targetType, plan.TargetSchema, plan.TargetTable)
 	plan.PlannedAction = "使用已有目标集合导入"
 
 	sourceCols, sourceExists, err := inspectTableColumns(sourceDB, plan.SourceSchema, plan.SourceTable)
 	if err != nil {
-		return plan, nil, nil, fmt.Errorf("获取源表字段失败: %w", err)
+		return plan, nil, nil, syncWrapDetailError("data_sync.backend.error.source_table_columns_failed", err)
 	}
 	if !sourceExists {
-		return plan, nil, nil, fmt.Errorf("源表不存在或无列定义: %s", tableName)
+		return plan, nil, nil, syncTextError("data_sync.backend.error.source_table_missing_or_no_columns", map[string]any{
+			"table": tableName,
+		})
 	}
 
 	targetExists, err := inspectMongoCollection(targetDB, plan.TargetSchema, plan.TargetTable)
 	if err != nil {
-		return plan, sourceCols, nil, fmt.Errorf("检查目标集合失败: %w", err)
+		return plan, sourceCols, nil, syncWrapDetailError("data_sync.backend.error.target_collection_check_failed", err)
 	}
 	plan.TargetTableExists = targetExists
 
@@ -70,13 +72,82 @@ func buildTabularToMongoPlan(config SyncConfig, tableName string, sourceDB db.Da
 		}
 		plan.PreDataSQL = append(plan.PreDataSQL, createCmd)
 		if config.CreateIndexes {
-			indexCmds, warnings, unsupported, created, skipped, err := buildMongoIndexCommands(sourceDB, plan.SourceSchema, plan.SourceTable, plan.TargetTable)
+			indexCmds, warnings, unsupported, unmigrated, created, skipped, err := buildMongoIndexCommands(sourceDB, plan.SourceSchema, plan.SourceTable, plan.TargetTable)
 			if err != nil {
 				plan.Warnings = append(plan.Warnings, fmt.Sprintf("读取源表索引失败，已跳过索引迁移：%v", err))
 			} else {
 				plan.PostDataSQL = append(plan.PostDataSQL, indexCmds...)
 				plan.Warnings = append(plan.Warnings, warnings...)
 				plan.UnsupportedObjects = append(plan.UnsupportedObjects, unsupported...)
+				plan.UnmigratedIndexes = append(plan.UnmigratedIndexes, unmigrated...)
+				plan.IndexesToCreate = created
+				plan.IndexesSkipped = skipped
+			}
+		}
+		return dedupeSchemaMigrationPlan(plan), sourceCols, nil, nil
+	default:
+		return dedupeSchemaMigrationPlan(plan), sourceCols, nil, nil
+	}
+}
+
+func buildMongoToMongoPlan(config SyncConfig, tableName string, sourceDB db.Database, targetDB db.Database) (SchemaMigrationPlan, []connection.ColumnDefinition, []connection.ColumnDefinition, error) {
+	plan := SchemaMigrationPlan{}
+	sourceType := resolveMigrationDBType(config.SourceConfig)
+	targetType := resolveMigrationDBType(config.TargetConfig)
+	plan.SourceSchema, plan.SourceTable = normalizeSyncSourceSchemaAndTable(config, tableName)
+	plan.TargetSchema, plan.TargetTable = normalizeSyncTargetSchemaAndTable(config, tableName)
+	plan.SourceQueryTable = qualifiedNameForQuery(sourceType, plan.SourceSchema, plan.SourceTable, tableName)
+	plan.TargetQueryTable = qualifiedTargetNameForQuery(targetType, plan.TargetSchema, plan.TargetTable)
+	plan.PlannedAction = "使用已有目标集合导入"
+
+	sourceCols, warnings, err := inferMongoCollectionColumns(sourceDB, plan.SourceTable)
+	if err != nil {
+		return plan, nil, nil, err
+	}
+	plan.Warnings = append(plan.Warnings, warnings...)
+	if len(sourceCols) == 0 {
+		return plan, nil, nil, syncTextError("data_sync.backend.error.source_collection_no_migratable_fields", map[string]any{
+			"collection": tableName,
+		})
+	}
+
+	targetExists, err := inspectMongoCollection(targetDB, plan.TargetSchema, plan.TargetTable)
+	if err != nil {
+		return plan, sourceCols, nil, syncWrapDetailError("data_sync.backend.error.target_collection_check_failed", err)
+	}
+	plan.TargetTableExists = targetExists
+
+	strategy := normalizeTargetTableStrategy(config.TargetTableStrategy)
+	if targetExists {
+		plan.Warnings = append(plan.Warnings, "MongoDB 为弱 schema 目标，字段结构以写入文档为准，不执行目标列校验")
+		if strategy != "existing_only" {
+			plan.Warnings = append(plan.Warnings, "目标集合已存在，当前仅执行数据导入；不会自动重建已有索引")
+		}
+		return dedupeSchemaMigrationPlan(plan), sourceCols, nil, nil
+	}
+
+	switch strategy {
+	case "existing_only":
+		plan.PlannedAction = "目标集合不存在，需先手工创建"
+		plan.Warnings = append(plan.Warnings, "当前策略要求目标集合已存在，执行时不会自动创建")
+		return dedupeSchemaMigrationPlan(plan), sourceCols, nil, nil
+	case "smart", "auto_create_if_missing":
+		plan.AutoCreate = true
+		plan.PlannedAction = "目标集合不存在，将自动创建集合后导入"
+		createCmd, err := buildMongoCreateCollectionCommand(plan.TargetTable)
+		if err != nil {
+			return plan, sourceCols, nil, err
+		}
+		plan.PreDataSQL = append(plan.PreDataSQL, createCmd)
+		if config.CreateIndexes {
+			indexCmds, indexWarnings, unsupported, unmigrated, created, skipped, err := buildMongoIndexCommands(sourceDB, plan.SourceSchema, plan.SourceTable, plan.TargetTable)
+			if err != nil {
+				plan.Warnings = append(plan.Warnings, fmt.Sprintf("读取源集合索引失败，已跳过索引迁移：%v", err))
+			} else {
+				plan.PostDataSQL = append(plan.PostDataSQL, indexCmds...)
+				plan.Warnings = append(plan.Warnings, indexWarnings...)
+				plan.UnsupportedObjects = append(plan.UnsupportedObjects, unsupported...)
+				plan.UnmigratedIndexes = append(plan.UnmigratedIndexes, unmigrated...)
 				plan.IndexesToCreate = created
 				plan.IndexesSkipped = skipped
 			}
@@ -89,10 +160,10 @@ func buildTabularToMongoPlan(config SyncConfig, tableName string, sourceDB db.Da
 
 func buildMongoToMySQLPlan(config SyncConfig, tableName string, sourceDB db.Database, targetDB db.Database) (SchemaMigrationPlan, []connection.ColumnDefinition, []connection.ColumnDefinition, error) {
 	plan := SchemaMigrationPlan{}
-	plan.SourceSchema, plan.SourceTable = normalizeSchemaAndTable(config.SourceConfig.Type, config.SourceConfig.Database, tableName)
-	plan.TargetSchema, plan.TargetTable = normalizeSchemaAndTable(config.TargetConfig.Type, config.TargetConfig.Database, tableName)
+	plan.SourceSchema, plan.SourceTable = normalizeSyncSourceSchemaAndTable(config, tableName)
+	plan.TargetSchema, plan.TargetTable = normalizeSyncTargetSchemaAndTable(config, tableName)
 	plan.SourceQueryTable = qualifiedNameForQuery(config.SourceConfig.Type, plan.SourceSchema, plan.SourceTable, tableName)
-	plan.TargetQueryTable = qualifiedNameForQuery(config.TargetConfig.Type, plan.TargetSchema, plan.TargetTable, tableName)
+	plan.TargetQueryTable = qualifiedTargetNameForQuery(config.TargetConfig.Type, plan.TargetSchema, plan.TargetTable)
 	plan.PlannedAction = "使用已有目标表导入"
 
 	sourceCols, warnings, err := inferMongoCollectionColumns(sourceDB, plan.SourceTable)
@@ -101,12 +172,14 @@ func buildMongoToMySQLPlan(config SyncConfig, tableName string, sourceDB db.Data
 	}
 	plan.Warnings = append(plan.Warnings, warnings...)
 	if len(sourceCols) == 0 {
-		return plan, nil, nil, fmt.Errorf("源集合未推断出可迁移字段: %s", tableName)
+		return plan, nil, nil, syncTextError("data_sync.backend.error.source_collection_no_migratable_fields", map[string]any{
+			"collection": tableName,
+		})
 	}
 
 	targetCols, targetExists, err := inspectTableColumns(targetDB, plan.TargetSchema, plan.TargetTable)
 	if err != nil {
-		return plan, sourceCols, nil, fmt.Errorf("获取目标表字段失败: %w", err)
+		return plan, sourceCols, nil, syncWrapDetailError("data_sync.backend.error.target_table_columns_failed", err)
 	}
 	plan.TargetTableExists = targetExists
 
@@ -174,15 +247,60 @@ func buildMongoCreateCollectionCommand(collection string) (string, error) {
 	return string(data), nil
 }
 
-func buildMongoIndexCommands(sourceDB db.Database, dbName, tableName, targetCollection string) ([]string, []string, []string, int, int, error) {
+func buildMongoIndexCommand(targetCollection string, idx groupedIndex, text bool) (string, error) {
+	keyParts := make([]string, 0, len(idx.Columns))
+	for _, column := range idx.Columns {
+		nameJSON, err := json.Marshal(strings.TrimSpace(column.Name))
+		if err != nil {
+			return "", err
+		}
+		value := "1"
+		if text {
+			value = `"text"`
+		}
+		keyParts = append(keyParts, fmt.Sprintf("%s:%s", nameJSON, value))
+	}
+	command := struct {
+		CreateIndexes string `json:"createIndexes"`
+		Indexes       []struct {
+			Name   string          `json:"name"`
+			Key    json.RawMessage `json:"key"`
+			Unique bool            `json:"unique"`
+		} `json:"indexes"`
+	}{CreateIndexes: strings.TrimSpace(targetCollection)}
+	command.Indexes = append(command.Indexes, struct {
+		Name   string          `json:"name"`
+		Key    json.RawMessage `json:"key"`
+		Unique bool            `json:"unique"`
+	}{
+		Name:   strings.TrimSpace(idx.Name),
+		Key:    json.RawMessage(`{` + strings.Join(keyParts, ",") + `}`),
+		Unique: idx.Unique,
+	})
+	data, err := json.Marshal(command)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+func remediationStatements(command string) []string {
+	if strings.TrimSpace(command) == "" {
+		return nil
+	}
+	return []string{command}
+}
+
+func buildMongoIndexCommands(sourceDB db.Database, dbName, tableName, targetCollection string) ([]string, []string, []string, []UnmigratedIndex, int, int, error) {
 	indexes, err := sourceDB.GetIndexes(dbName, tableName)
 	if err != nil {
-		return nil, nil, nil, 0, 0, err
+		return nil, nil, nil, nil, 0, 0, err
 	}
 	grouped := groupIndexDefinitions(indexes)
 	cmds := make([]string, 0, len(grouped))
 	warnings := make([]string, 0)
 	unsupported := make([]string, 0)
+	unmigrated := make([]UnmigratedIndex, 0)
 	created := 0
 	skipped := 0
 	for _, idx := range grouped {
@@ -191,48 +309,92 @@ func buildMongoIndexCommands(sourceDB db.Database, dbName, tableName, targetColl
 			continue
 		}
 		if len(idx.Columns) == 0 {
+			reason := fmt.Sprintf("索引 %s 缺少列定义，已跳过", name)
 			skipped++
-			unsupported = append(unsupported, fmt.Sprintf("索引 %s 缺少列定义，已跳过", name))
+			unsupported = append(unsupported, reason)
+			unmigrated = append(unmigrated, UnmigratedIndex{
+				Name:       name,
+				Columns:    []IndexMigrationColumn{},
+				Unique:     idx.Unique,
+				IndexType:  idx.IndexType,
+				ReasonCode: "missing_columns",
+				Reason:     reason,
+			})
 			continue
 		}
 		kind := strings.ToLower(strings.TrimSpace(idx.IndexType))
-		if idx.SubPart > 0 {
+		if hasIndexPrefix(idx.Columns) {
+			reason := fmt.Sprintf("索引 %s 使用前缀长度，MongoDB 目标暂不支持等价迁移", name)
+			remediation, _ := buildMongoIndexCommand(targetCollection, idx, false)
 			skipped++
-			unsupported = append(unsupported, fmt.Sprintf("索引 %s 使用前缀长度，MongoDB 目标暂不支持等价迁移", name))
+			unsupported = append(unsupported, reason)
+			unmigrated = append(unmigrated, UnmigratedIndex{
+				Name:                  name,
+				Columns:               append([]IndexMigrationColumn(nil), idx.Columns...),
+				Unique:                idx.Unique,
+				IndexType:             idx.IndexType,
+				ReasonCode:            "prefix_index_requires_review",
+				Reason:                reason,
+				RemediationStatements: remediationStatements(remediation),
+			})
+			continue
+		}
+		if kind == "fulltext" {
+			reason := fmt.Sprintf("索引 %s 类型=%s，MongoDB 目标暂不支持等价迁移", name, idx.IndexType)
+			remediation, _ := buildMongoIndexCommand(targetCollection, idx, true)
+			skipped++
+			unsupported = append(unsupported, reason)
+			unmigrated = append(unmigrated, UnmigratedIndex{
+				Name:                  name,
+				Columns:               append([]IndexMigrationColumn(nil), idx.Columns...),
+				Unique:                idx.Unique,
+				IndexType:             idx.IndexType,
+				ReasonCode:            "fulltext_requires_review",
+				Reason:                reason,
+				RemediationStatements: remediationStatements(remediation),
+			})
 			continue
 		}
 		if kind != "" && kind != "btree" {
-			warnings = append(warnings, fmt.Sprintf("索引 %s 类型=%s 将按普通索引迁移到 MongoDB", name, idx.IndexType))
-		}
-		keySpec := make(map[string]int)
-		for _, col := range idx.Columns {
-			keySpec[col] = 1
-		}
-		command := map[string]interface{}{
-			"createIndexes": strings.TrimSpace(targetCollection),
-			"indexes": []map[string]interface{}{{
-				"name":   name,
-				"key":    keySpec,
-				"unique": idx.Unique,
-			}},
-		}
-		data, err := json.Marshal(command)
-		if err != nil {
+			reason := fmt.Sprintf("索引 %s 类型=%s，MongoDB 目标暂不支持等价迁移", name, idx.IndexType)
 			skipped++
-			unsupported = append(unsupported, fmt.Sprintf("索引 %s 生成 MongoDB createIndexes 命令失败：%v", name, err))
+			unsupported = append(unsupported, reason)
+			unmigrated = append(unmigrated, UnmigratedIndex{
+				Name:       name,
+				Columns:    append([]IndexMigrationColumn(nil), idx.Columns...),
+				Unique:     idx.Unique,
+				IndexType:  idx.IndexType,
+				ReasonCode: "unsupported_index_type",
+				Reason:     reason,
+			})
 			continue
 		}
-		cmds = append(cmds, string(data))
+		command, err := buildMongoIndexCommand(targetCollection, idx, false)
+		if err != nil {
+			reason := fmt.Sprintf("索引 %s 生成 MongoDB createIndexes 命令失败：%v", name, err)
+			skipped++
+			unsupported = append(unsupported, reason)
+			unmigrated = append(unmigrated, UnmigratedIndex{
+				Name:       name,
+				Columns:    append([]IndexMigrationColumn(nil), idx.Columns...),
+				Unique:     idx.Unique,
+				IndexType:  idx.IndexType,
+				ReasonCode: "remediation_generation_failed",
+				Reason:     reason,
+			})
+			continue
+		}
+		cmds = append(cmds, command)
 		created++
 	}
-	return cmds, dedupeStrings(warnings), dedupeStrings(unsupported), created, skipped, nil
+	return cmds, dedupeStrings(warnings), dedupeStrings(unsupported), unmigrated, created, skipped, nil
 }
 
 func inferMongoCollectionColumns(sourceDB db.Database, collection string) ([]connection.ColumnDefinition, []string, error) {
 	query := fmt.Sprintf(`{"find":"%s","filter":{},"limit":200}`, strings.TrimSpace(collection))
 	rows, _, err := sourceDB.Query(query)
 	if err != nil {
-		return nil, nil, fmt.Errorf("读取源集合样本失败: %w", err)
+		return nil, nil, syncWrapDetailError("data_sync.backend.error.mongo_read_source_samples_failed", err)
 	}
 	if len(rows) == 0 {
 		return []connection.ColumnDefinition{{Name: "_id", Type: "varchar(64)", Nullable: "NO", Key: "PRI"}}, []string{"源集合暂无样本数据，仅按 `_id` 生成基础主键列"}, nil
@@ -381,6 +543,7 @@ func buildMongoToMySQLCreateTablePlan(config SyncConfig, targetQueryTable string
 		warnings = append(warnings, fmt.Sprintf("读取源集合索引失败，已跳过索引迁移：%v", err))
 		return createSQL, nil, dedupeStrings(warnings), dedupeStrings(unsupported), 0, 0, nil
 	}
+	indexes = applyIndexNamePrefix(indexes, config.IndexNamePrefix)
 	grouped := groupIndexDefinitions(indexes)
 	postSQL := make([]string, 0, len(grouped))
 	created := 0
@@ -397,7 +560,7 @@ func buildMongoToMySQLCreateTablePlan(config SyncConfig, targetQueryTable string
 		}
 		quotedCols := make([]string, 0, len(idx.Columns))
 		for _, col := range idx.Columns {
-			quotedCols = append(quotedCols, quoteIdentByType("mysql", col))
+			quotedCols = append(quotedCols, quoteIdentByType("mysql", col.Name))
 		}
 		prefix := "CREATE INDEX"
 		if idx.Unique {
@@ -432,10 +595,10 @@ func moveStringToFront(items []string, target string) []string {
 func buildMongoToPGLikePlan(config SyncConfig, tableName string, sourceDB db.Database, targetDB db.Database) (SchemaMigrationPlan, []connection.ColumnDefinition, []connection.ColumnDefinition, error) {
 	plan := SchemaMigrationPlan{}
 	targetType := strings.ToLower(strings.TrimSpace(config.TargetConfig.Type))
-	plan.SourceSchema, plan.SourceTable = normalizeSchemaAndTable(config.SourceConfig.Type, config.SourceConfig.Database, tableName)
-	plan.TargetSchema, plan.TargetTable = normalizeSchemaAndTable(config.TargetConfig.Type, config.TargetConfig.Database, tableName)
+	plan.SourceSchema, plan.SourceTable = normalizeSyncSourceSchemaAndTable(config, tableName)
+	plan.TargetSchema, plan.TargetTable = normalizeSyncTargetSchemaAndTable(config, tableName)
 	plan.SourceQueryTable = qualifiedNameForQuery(config.SourceConfig.Type, plan.SourceSchema, plan.SourceTable, tableName)
-	plan.TargetQueryTable = qualifiedNameForQuery(config.TargetConfig.Type, plan.TargetSchema, plan.TargetTable, tableName)
+	plan.TargetQueryTable = qualifiedTargetNameForQuery(config.TargetConfig.Type, plan.TargetSchema, plan.TargetTable)
 	plan.PlannedAction = "使用已有目标表导入"
 
 	sourceCols, warnings, err := inferMongoCollectionColumns(sourceDB, plan.SourceTable)
@@ -444,12 +607,14 @@ func buildMongoToPGLikePlan(config SyncConfig, tableName string, sourceDB db.Dat
 	}
 	plan.Warnings = append(plan.Warnings, warnings...)
 	if len(sourceCols) == 0 {
-		return plan, nil, nil, fmt.Errorf("源集合未推断出可迁移字段: %s", tableName)
+		return plan, nil, nil, syncTextError("data_sync.backend.error.source_collection_no_migratable_fields", map[string]any{
+			"collection": tableName,
+		})
 	}
 
 	targetCols, targetExists, err := inspectTableColumns(targetDB, plan.TargetSchema, plan.TargetTable)
 	if err != nil {
-		return plan, sourceCols, nil, fmt.Errorf("获取目标表字段失败: %w", err)
+		return plan, sourceCols, nil, syncWrapDetailError("data_sync.backend.error.target_table_columns_failed", err)
 	}
 	plan.TargetTableExists = targetExists
 
@@ -553,6 +718,7 @@ func buildMongoToPGLikeCreateTablePlan(targetType string, config SyncConfig, tar
 		warnings = append(warnings, fmt.Sprintf("读取源集合索引失败，已跳过索引迁移：%v", err))
 		return createSQL, nil, dedupeStrings(warnings), dedupeStrings(unsupported), 0, 0, nil
 	}
+	indexes = applyIndexNamePrefix(indexes, config.IndexNamePrefix)
 	grouped := groupIndexDefinitions(indexes)
 	postSQL := make([]string, 0, len(grouped))
 	created := 0
@@ -569,7 +735,7 @@ func buildMongoToPGLikeCreateTablePlan(targetType string, config SyncConfig, tar
 		}
 		quotedCols := make([]string, 0, len(idx.Columns))
 		for _, col := range idx.Columns {
-			quotedCols = append(quotedCols, quoteIdentByType(targetType, col))
+			quotedCols = append(quotedCols, quoteIdentByType(targetType, col.Name))
 		}
 		prefix := "CREATE INDEX"
 		if idx.Unique {

@@ -50,7 +50,7 @@ func (f *fakeStartupRetryDB) GetTriggers(dbName, tableName string) ([]connection
 	return nil, nil
 }
 
-func TestConnectDatabaseWithStartupRetry_RetriesTransientFailureAndReappliesGlobalProxy(t *testing.T) {
+func TestConnectDatabaseWithStartupRetry_RetriesTransientFailureWithoutApplyingGlobalProxy(t *testing.T) {
 	originalNewDatabaseFunc := newDatabaseFunc
 	originalResolveDialConfigWithProxyFunc := resolveDialConfigWithProxyFunc
 	snapshot := currentGlobalProxyConfig()
@@ -101,11 +101,11 @@ func TestConnectDatabaseWithStartupRetry_RetriesTransientFailureAndReappliesGlob
 	if seenConfigs[0].UseProxy {
 		t.Fatalf("expected first attempt without proxy, got %+v", seenConfigs[0])
 	}
-	if !seenConfigs[1].UseProxy {
-		t.Fatalf("expected second attempt with proxy after startup retry, got %+v", seenConfigs[1])
+	if seenConfigs[1].UseProxy {
+		t.Fatalf("expected global proxy change not to affect second database attempt, got %+v", seenConfigs[1])
 	}
-	if !effectiveConfig.UseProxy {
-		t.Fatalf("expected returned effective config to include proxy, got %+v", effectiveConfig)
+	if effectiveConfig.UseProxy {
+		t.Fatalf("expected returned effective config to exclude global proxy, got %+v", effectiveConfig)
 	}
 }
 
@@ -300,10 +300,10 @@ func TestGetDatabaseWithPing_CoolsDownRepeatedFailures(t *testing.T) {
 	}
 
 	a := &App{
-		startedAt:      time.Now().Add(-startupConnectRetryWindow - time.Second),
-		dbCache:        make(map[string]cachedDatabase),
+		startedAt:       time.Now().Add(-startupConnectRetryWindow - time.Second),
+		dbCache:         make(map[string]cachedDatabase),
 		connectFailures: make(map[string]cachedConnectFailure),
-		runningQueries: make(map[string]queryContext),
+		runningQueries:  make(map[string]queryContext),
 	}
 	config := connection.ConnectionConfig{Type: "postgres", Host: "10.1.131.86", Port: 5432, User: "postgres"}
 
@@ -321,6 +321,88 @@ func TestGetDatabaseWithPing_CoolsDownRepeatedFailures(t *testing.T) {
 	}
 	if connectCalls != 1 {
 		t.Fatalf("expected repeated request during cooldown to avoid reconnecting, got %d connect attempts", connectCalls)
+	}
+}
+
+func TestGetDatabaseWithPing_DoesNotCoolDownDuringStartupWindow(t *testing.T) {
+	originalNewDatabaseFunc := newDatabaseFunc
+	originalResolveDialConfigWithProxyFunc := resolveDialConfigWithProxyFunc
+	defer func() {
+		newDatabaseFunc = originalNewDatabaseFunc
+		resolveDialConfigWithProxyFunc = originalResolveDialConfigWithProxyFunc
+	}()
+
+	connectCalls := 0
+	newDatabaseFunc = func(dbType string) (db.Database, error) {
+		return &fakeStartupRetryDB{
+			connect: func(config connection.ConnectionConfig) error {
+				connectCalls++
+				return errors.New("dial tcp 10.1.131.86:5432: connect: connection refused")
+			},
+		}, nil
+	}
+	resolveDialConfigWithProxyFunc = func(raw connection.ConnectionConfig) (connection.ConnectionConfig, error) {
+		return raw, nil
+	}
+
+	a := &App{
+		startedAt:       time.Now(),
+		dbCache:         make(map[string]cachedDatabase),
+		connectFailures: make(map[string]cachedConnectFailure),
+		runningQueries:  make(map[string]queryContext),
+	}
+	config := connection.ConnectionConfig{Type: "postgres", Host: "10.1.131.86", Port: 5432, User: "postgres"}
+
+	_, firstErr := a.getDatabaseWithPing(config, false)
+	if firstErr == nil {
+		t.Fatal("expected first connection attempt to fail")
+	}
+	if len(a.connectFailures) != 0 {
+		t.Fatalf("startup-window failures must not record connect cooldown, got %#v", a.connectFailures)
+	}
+
+	_, secondErr := a.getDatabaseWithPing(config, false)
+	if secondErr == nil {
+		t.Fatal("expected second connection attempt to fail with the real error")
+	}
+	if strings.Contains(secondErr.Error(), "cooldown") || strings.Contains(secondErr.Error(), "冷却") {
+		t.Fatalf("startup-window retry must not return cooldown, got %q", secondErr.Error())
+	}
+	if connectCalls != startupConnectRetryAttempts*2 {
+		t.Fatalf("expected startup-window retry to reconnect, got %d connect attempts", connectCalls)
+	}
+}
+
+func TestStartupWindowSkipsConnectFailureCooldownForAllDatabaseTypes(t *testing.T) {
+	dialErr := errors.New("dial tcp 10.1.131.86:3306: connect: connection refused")
+	for _, dbType := range []string{"mysql", "postgres", "sqlserver", "kingbase", "iotdb", "tdengine", "clickhouse", "oracle"} {
+		t.Run(dbType, func(t *testing.T) {
+			config := connection.ConnectionConfig{Type: dbType, Host: "10.1.131.86", Port: 3306, User: "root"}
+			key := getCacheKey(config)
+			a := &App{
+				startedAt:       time.Now(),
+				dbCache:         make(map[string]cachedDatabase),
+				connectFailures: make(map[string]cachedConnectFailure),
+				runningQueries:  make(map[string]queryContext),
+			}
+			flight, err := a.beginDatabaseConnectFlight(key, config)
+			if err != nil {
+				t.Fatalf("begin flight: %v", err)
+			}
+			defer a.finishDatabaseConnectFlight(flight)
+
+			if recordErr := a.recordConnectFailureForFlight(flight, key, dialErr); recordErr != nil {
+				t.Fatalf("recordConnectFailureForFlight: %v", recordErr)
+			}
+			if len(a.connectFailures) != 0 {
+				t.Fatalf("startup-window must not record cooldown for %s, got %#v", dbType, a.connectFailures)
+			}
+
+			a.connectFailures[key] = cachedConnectFailure{occurredAt: time.Now(), err: dialErr}
+			if cooldownErr := a.cachedConnectFailureError(config, key, "db.backend.message.connect_failure_cooldown"); cooldownErr != nil {
+				t.Fatalf("startup-window must ignore cached cooldown for %s, got %v", dbType, cooldownErr)
+			}
+		})
 	}
 }
 
@@ -349,10 +431,10 @@ func TestGetDatabaseWithPing_AllowsRetryAfterFailureCooldown(t *testing.T) {
 	}
 
 	a := &App{
-		startedAt:      time.Now().Add(-startupConnectRetryWindow - time.Second),
-		dbCache:        make(map[string]cachedDatabase),
+		startedAt:       time.Now().Add(-startupConnectRetryWindow - time.Second),
+		dbCache:         make(map[string]cachedDatabase),
 		connectFailures: make(map[string]cachedConnectFailure),
-		runningQueries: make(map[string]queryContext),
+		runningQueries:  make(map[string]queryContext),
 	}
 	config := connection.ConnectionConfig{Type: "postgres", Host: "10.1.131.86", Port: 5432, User: "postgres"}
 
@@ -384,6 +466,54 @@ func TestGetDatabaseWithPing_AllowsRetryAfterFailureCooldown(t *testing.T) {
 	}
 }
 
+func TestDBReleaseConnectionClearsFailedConnectCooldown(t *testing.T) {
+	originalNewDatabaseFunc := newDatabaseFunc
+	originalResolveDialConfigWithProxyFunc := resolveDialConfigWithProxyFunc
+	t.Cleanup(func() {
+		newDatabaseFunc = originalNewDatabaseFunc
+		resolveDialConfigWithProxyFunc = originalResolveDialConfigWithProxyFunc
+	})
+
+	connectCalls := 0
+	newDatabaseFunc = func(string) (db.Database, error) {
+		return &fakeStartupRetryDB{connect: func(connection.ConnectionConfig) error {
+			connectCalls++
+			if connectCalls == 1 {
+				return errors.New("dial tcp 10.1.131.86:5432: connect: connection refused")
+			}
+			return nil
+		}}, nil
+	}
+	resolveDialConfigWithProxyFunc = func(config connection.ConnectionConfig) (connection.ConnectionConfig, error) { return config, nil }
+
+	application := &App{
+		startedAt:       time.Now().Add(-startupConnectRetryWindow - time.Second),
+		dbCache:         make(map[string]cachedDatabase),
+		connectFailures: make(map[string]cachedConnectFailure),
+		runningQueries:  make(map[string]queryContext),
+	}
+	config := connection.ConnectionConfig{Type: "postgres", Host: "10.1.131.86", Port: 5432, User: "postgres"}
+	if result := application.DBConnect(config); result.Success {
+		t.Fatal("initial DBConnect should fail")
+	}
+	if result := application.DBGetDatabases(config); result.Success {
+		t.Fatal("DBGetDatabases should report the cached failed connection")
+	}
+	if connectCalls != 1 {
+		t.Fatalf("cooldown should avoid duplicate Connect before explicit retry, calls=%d", connectCalls)
+	}
+
+	if result := application.DBReleaseConnection(config); !result.Success {
+		t.Fatalf("DBReleaseConnection: %s", result.Message)
+	}
+	if result := application.DBGetDatabases(config); !result.Success {
+		t.Fatalf("DBGetDatabases after explicit release/retry: %s", result.Message)
+	}
+	if connectCalls != 2 {
+		t.Fatalf("explicit retry should start one fresh connection attempt, calls=%d", connectCalls)
+	}
+}
+
 func TestGetDatabaseWithPing_ClearsFailureCooldownAfterSuccess(t *testing.T) {
 	originalNewDatabaseFunc := newDatabaseFunc
 	originalResolveDialConfigWithProxyFunc := resolveDialConfigWithProxyFunc
@@ -409,10 +539,10 @@ func TestGetDatabaseWithPing_ClearsFailureCooldownAfterSuccess(t *testing.T) {
 	}
 
 	a := &App{
-		startedAt:      time.Now().Add(-startupConnectRetryWindow - time.Second),
-		dbCache:        make(map[string]cachedDatabase),
+		startedAt:       time.Now().Add(-startupConnectRetryWindow - time.Second),
+		dbCache:         make(map[string]cachedDatabase),
 		connectFailures: make(map[string]cachedConnectFailure),
-		runningQueries: make(map[string]queryContext),
+		runningQueries:  make(map[string]queryContext),
 	}
 	config := connection.ConnectionConfig{Type: "postgres", Host: "10.1.131.86", Port: 5432, User: "postgres"}
 

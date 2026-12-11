@@ -1,27 +1,24 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { Modal, Button, Input, Select, Form, Checkbox, message as antdMessage, Tooltip, Tabs, Space, Popconfirm, Slider } from 'antd';
-import { PlusOutlined, DeleteOutlined, EditOutlined, CheckOutlined, ApiOutlined, SafetyCertificateOutlined, RobotOutlined, ThunderboltOutlined, CloudOutlined, ExperimentOutlined, KeyOutlined, LinkOutlined, AppstoreOutlined, ToolOutlined } from '@ant-design/icons';
-import type { AIProviderConfig, AIProviderType, AISafetyLevel, AIContextLevel } from '../types';
-import {
-    QWEN_BAILIAN_ANTHROPIC_BASE_URL,
-    QWEN_CODING_PLAN_ANTHROPIC_BASE_URL,
-    QWEN_CODING_PLAN_MODELS,
-    resolveProviderPresetKey,
-    resolvePresetBaseURL,
-    resolvePresetModelSelection,
-    resolvePresetTransport,
-} from '../utils/aiProviderPresets';
-import {
-    PROVIDER_PRESET_CARD_BASE_STYLE,
-    PROVIDER_PRESET_CARD_CONTENT_STYLE,
-    PROVIDER_PRESET_CARD_DESCRIPTION_STYLE,
-    PROVIDER_PRESET_GRID_STYLE,
-    PROVIDER_PRESET_CARD_TITLE_STYLE,
-} from '../utils/aiSettingsPresetLayout';
-import { resolveProviderSecretDraft } from '../utils/providerSecretDraft';
-import { buildAddProviderEditorSession, buildClosedProviderEditorSession, buildEditProviderEditorSession, type ProviderEditorSession } from '../utils/aiProviderEditorState';
-
+import React, { useCallback, useRef } from 'react';
+import Modal from './common/ResizableDraggableModal';
+import AiSparkOutlined from './icons/AiSparkOutlined';
+import { withAISettingsLeaveGuard, type AISettingsLeaveGuard } from '../utils/aiSettingsLeaveGuard';
+import { APP_STATIC_FEEDBACK_Z_INDEX_BASE } from '../utils/overlayZIndex';
 import type { OverlayWorkbenchTheme } from '../utils/overlayWorkbenchTheme';
+import { useI18n } from '../i18n/provider';
+import AIBuiltinToolsCatalog from './ai/AIBuiltinToolsCatalog';
+import AISettingsMCPSection from './ai/AISettingsMCPSection';
+import AISettingsSidebar, { type AISettingsSectionKey } from './ai/AISettingsSidebar';
+import AISettingsSafetySection from './ai/AISettingsSafetySection';
+import AISettingsContextSection from './ai/AISettingsContextSection';
+import AISettingsRunPolicySection from './ai/AISettingsRunPolicySection';
+import AISettingsProvidersSection from './ai/AISettingsPluginProviderSection';
+import { AIPluginProviderScope } from '../plugins/aiProvider/context';
+import AISettingsInsightSection from './ai/AISettingsInsightSection';
+import AISettingsPromptsSection from './ai/AISettingsPromptsSection';
+import AISettingsSkillsSection from './ai/AISettingsSkillsSection';
+import { useAISettingsState } from './aiSettings/hooks/useAISettingsState';
+import { useAISettingsProviderEditing } from './aiSettings/hooks/useAISettingsProviderEditing';
+import { useAISettingsMcpAndPresets } from './aiSettings/hooks/useAISettingsMcpAndPresets';
 
 interface AISettingsModalProps {
     open: boolean;
@@ -29,720 +26,316 @@ interface AISettingsModalProps {
     darkMode: boolean;
     overlayTheme: OverlayWorkbenchTheme;
     focusProviderId?: string;
+    onBeforeExternalMCPUse?: () => Promise<void>;
 }
 
-// 预设配置：每个预设映射到后端 type（openai/anthropic/gemini/custom）并附带默认 URL 和 Model
-interface ProviderPreset {
-    key: string;
-    label: string;
-    icon: React.ReactNode;
-    desc: string;
-    color: string;
-    backendType: AIProviderType;
-    fixedApiFormat?: string;
-    defaultBaseUrl: string;
-    defaultModel: string;
-    models: string[];
+export interface AISettingsContentProps {
+    active: boolean;
+    darkMode: boolean;
+    overlayTheme: OverlayWorkbenchTheme;
+    focusProviderId?: string;
+    hideSidebar?: boolean;
+    section?: AISettingsSectionKey;
+    onSectionChange?: (section: AISettingsSectionKey) => void;
+    providersView?: 'workspace' | 'connected';
+    onProvidersViewChange?: (view: 'workspace' | 'connected') => void;
+    onCloseHost?: () => void;
+    onBeforeExternalMCPUse?: () => Promise<void>;
+    onLeaveGuardChange?: (guard: AISettingsLeaveGuard | null) => void;
+    confirmationZIndex?: number;
 }
 
-const PROVIDER_PRESETS: ProviderPreset[] = [
-    { key: 'openai', label: 'OpenAI', icon: <ApiOutlined />, desc: 'GPT-5.4 / 5.3 系列', color: '#10b981', backendType: 'openai', defaultBaseUrl: 'https://api.openai.com/v1', defaultModel: 'gpt-4o', models: [] },
-    { key: 'deepseek', label: 'DeepSeek', icon: <ThunderboltOutlined />, desc: 'DeepSeek-V4 / R1', color: '#3b82f6', backendType: 'openai', defaultBaseUrl: 'https://api.deepseek.com/v1', defaultModel: 'deepseek-chat', models: [] },
-    { key: 'qwen-bailian', label: '通义千问（百炼通用）', icon: <CloudOutlined />, desc: '百炼 Anthropic 兼容 / 模型从远端拉取', color: '#6366f1', backendType: 'anthropic', defaultBaseUrl: QWEN_BAILIAN_ANTHROPIC_BASE_URL, defaultModel: '', models: [] },
-    { key: 'qwen-coding-plan', label: '通义千问（Coding Plan）', icon: <CloudOutlined />, desc: 'Claude Code CLI 代理链路 / 使用官方支持模型清单', color: '#4f46e5', backendType: 'custom', fixedApiFormat: 'claude-cli', defaultBaseUrl: QWEN_CODING_PLAN_ANTHROPIC_BASE_URL, defaultModel: '', models: QWEN_CODING_PLAN_MODELS },
-    { key: 'zhipu', label: '智谱 GLM', icon: <ExperimentOutlined />, desc: 'GLM-5 / GLM-5-Turbo', color: '#0ea5e9', backendType: 'openai', defaultBaseUrl: 'https://open.bigmodel.cn/api/paas/v4', defaultModel: 'glm-4', models: [] },
-    { key: 'moonshot', label: 'Kimi', icon: <ExperimentOutlined />, desc: 'Kimi K2.5 (Anthropic 兼容)', color: '#0d9488', backendType: 'anthropic', defaultBaseUrl: 'https://api.moonshot.cn/anthropic', defaultModel: 'moonshot-v1-8k', models: [] },
-    { key: 'anthropic', label: 'Claude', icon: <ExperimentOutlined />, desc: 'Claude Opus/Sonnet', color: '#d97706', backendType: 'anthropic', defaultBaseUrl: 'https://api.anthropic.com', defaultModel: 'claude-3-5-sonnet-20241022', models: [] },
-    { key: 'gemini', label: 'Gemini', icon: <CloudOutlined />, desc: 'Gemini 3.1 / 2.5 系列', color: '#059669', backendType: 'gemini', defaultBaseUrl: 'https://generativelanguage.googleapis.com', defaultModel: 'gemini-2.5-flash', models: [] },
-    { key: 'volcengine-ark', label: '火山方舟', icon: <CloudOutlined />, desc: 'Ark 通用推理 / 豆包模型', color: '#0ea5e9', backendType: 'openai', defaultBaseUrl: 'https://ark.cn-beijing.volces.com/api/v3', defaultModel: '', models: [] },
-    { key: 'volcengine-coding', label: '火山 Coding Plan', icon: <CloudOutlined />, desc: 'Ark Code / Coding Plan', color: '#0284c7', backendType: 'openai', defaultBaseUrl: 'https://ark.cn-beijing.volces.com/api/coding/v3', defaultModel: '', models: [] },
-    { key: 'minimax', label: 'MiniMax', icon: <ExperimentOutlined />, desc: 'M2.7 / M2.5 系列 (Anthropic 兼容)', color: '#e11d48', backendType: 'anthropic', defaultBaseUrl: 'https://api.minimaxi.com/anthropic', defaultModel: 'MiniMax-M2.7', models: ['MiniMax-M2.7', 'MiniMax-M2.7-highspeed', 'MiniMax-M2.5', 'MiniMax-M2.5-highspeed', 'MiniMax-M2.1', 'MiniMax-M2.1-highspeed', 'MiniMax-M2'] },
-    { key: 'ollama', label: 'Ollama', icon: <AppstoreOutlined />, desc: '本地部署开源模型', color: '#78716c', backendType: 'openai', defaultBaseUrl: 'http://localhost:11434/v1', defaultModel: 'llama3', models: [] },
-    { key: 'custom', label: '自定义', icon: <AppstoreOutlined />, desc: '自定义 API 端点', color: '#64748b', backendType: 'custom', defaultBaseUrl: '', defaultModel: '', models: [] },
-];
+const AISettingsContentInner: React.FC<AISettingsContentProps> = ({ active, darkMode, overlayTheme, focusProviderId, hideSidebar = false, section, onSectionChange, providersView = 'workspace', onProvidersViewChange, onCloseHost, onBeforeExternalMCPUse, onLeaveGuardChange, confirmationZIndex = APP_STATIC_FEEDBACK_Z_INDEX_BASE }) => {
+    const {
+      t, defaultMCPHTTPServerStatus, providers, activeProviderId, setActiveProviderId,
+      pendingProviderId, setPendingProviderId, providersLoading, setProvidersLoading,
+      providersLoadError, safetyLevel, setSafetyLevel, resultMaskingSettings,
+      setResultMaskingSettings, resultMaskingLoading, resultMaskingSaving, setResultMaskingSaving,
+      resultMaskingLoadError, resultMaskingSaveError, setResultMaskingSaveError, contextLevel,
+      setContextLevel, runPolicy, setRunPolicy, runRuntime, setRunRuntime, runPolicyRevision,
+      setRunPolicyRevision, runPolicyLoading, runPolicySaving, setRunPolicySaving, runPolicyError,
+      setRunPolicyError, ledgerState, mcpServers, setMCPServers, mcpTools, setMCPTools,
+      mcpHTTPServerStatus, setMCPHTTPServerStatus, mcpHTTPServerDraft, setMCPHTTPServerDraft,
+      mcpHTTPServerLoading, setMCPHTTPServerLoading, skills, setSkills, editingProvider,
+      setEditingProvider, isEditing, loading, setLoading, testStatus, setTestStatus, testResult,
+      setTestResult, providerTesting, setProviderTesting, providerSaving, setProviderSaving,
+      providerSaveMode, setProviderSaveMode, providerDirty, builtinPrompts, userPromptSettings,
+      setUserPromptSettings, activeSection, applySection, primaryPasswordVisible,
+      setPrimaryPasswordVisible, form, modalBodyRef, settingsContentScrollRef, mountedRef,
+      activeRef, committedProviderRef, switchTargetRef, switchRunningRef, providerLoadSequenceRef,
+      editorSessionRef, openedFocusProviderRef, configRevisionRef, testRequestRef, saveRunningRef,
+      editedFieldsRef, providerDirtyRef, providerBaselineRef, discardConfirmationRef,
+      cancelDiscardRef, invalidateProviderTest, refreshProviderDirty, handleProviderValuesChange,
+      handleCLIDefaults, aiChatOpenMode, setAIChatOpenMode, messageApi, messageContextHolder,
+      modalApi, modalContextHolder, cardBg, cardBorder, inputBg, watchedPresetKey, watchedApiFormat,
+      localizedProviderPresets, findLocalizedPreset, matchLocalizedProviderPreset,
+      skillRequiredToolOptions, resolveAIService, copyTextToClipboard,
+      handleCopySelectedMCPConfigPath, handleCopySelectedMCPLaunchCommand,
+      handleInstallSelectedMCPClient, handleUpdateStaleMCPClients, handleSelectMCPClient,
+      loadMCPClientStatuses, mcpClientStatusLoading, mcpClientStatuses, selectedMCPClient,
+      selectedMCPClientCommandText, selectedMCPClientStatus, loadProviders, loadConfig,
+      applyProviderEditorSession, resetProviderEditorSession,
+    } = useAISettingsState({ section, onSectionChange, active, darkMode, onBeforeExternalMCPUse });
 
-const findPreset = (key: string): ProviderPreset => PROVIDER_PRESETS.find(p => p.key === key) || PROVIDER_PRESETS[PROVIDER_PRESETS.length - 1];
+    const {
+      confirmProviderLeave, handleCancelProviderEdit, handleAddProvider, handleApplyPartnerBaseUrl,
+      handleEditProvider, handleDeleteProvider, buildProviderPayload, handleSaveProvider,
+      handleSetActive, handleSafetyChange, handleSaveResultMasking, handleContextChange,
+      handleReloadRunPolicy,
+    } = useAISettingsProviderEditing({
+      confirmationZIndex, saveRunningRef, messageApi, t, providerDirtyRef, discardConfirmationRef,
+      mountedRef, activeRef, resetProviderEditorSession, cancelDiscardRef, modalApi,
+      onLeaveGuardChange, active, providers, applyProviderEditorSession, editorSessionRef,
+      invalidateProviderTest, resolveAIService, focusProviderId, openedFocusProviderRef,
+      applySection, committedProviderRef, editingProvider, loadProviders, form, configRevisionRef,
+      setProviderSaveMode, setProviderSaving, setEditingProvider, providerBaselineRef,
+      refreshProviderDirty, switchRunningRef, switchTargetRef, setPendingProviderId,
+      providerLoadSequenceRef, setProvidersLoading, setActiveProviderId, setSafetyLevel,
+      resultMaskingLoadError, resultMaskingSaving, setResultMaskingSaving,
+      setResultMaskingSaveError, resultMaskingSettings, setContextLevel, setRunPolicyError,
+      loadConfig,
+    });
 
-const matchProviderPreset = (provider: Pick<AIProviderConfig, 'type' | 'baseUrl' | 'apiFormat'>): ProviderPreset => {
-    const presetKey = resolveProviderPresetKey(provider, PROVIDER_PRESETS, 'custom');
-    return findPreset(presetKey);
+    const {
+      handleSaveRunPolicy, handleSaveUserPromptSettings, updateMCPServerDraft, handleAddMCPServer,
+      handleSaveMCPServer, handleDeleteMCPServer, handleTestMCPServer, handleToggleMCPHTTPServer,
+      handleUpdateMCPHTTPServerDraft, handleCopyMCPHTTPServerURL,
+      handleCopyMCPHTTPServerAuthorization, updateSkillDraft, handleAddSkill, handleSaveSkill,
+      handleDeleteSkill, handleTestProvider, handleSyncProviderModels, handlePresetChange,
+      handleProviderConnectionModeChange, handleProviderAuthModeChange, renderSectionPanel,
+    } = useAISettingsMcpAndPresets({
+      runPolicySaving, setRunPolicySaving, setRunPolicyError, resolveAIService, t,
+      runPolicyRevision, setRunPolicyRevision, runRuntime, setRunRuntime, runPolicy, setRunPolicy,
+      mountedRef, activeRef, messageApi, setLoading, userPromptSettings, setUserPromptSettings,
+      setMCPServers, loadConfig, setMCPTools, onBeforeExternalMCPUse, setMCPHTTPServerLoading,
+      mcpHTTPServerDraft, setMCPHTTPServerDraft, defaultMCPHTTPServerStatus, setMCPHTTPServerStatus,
+      mcpHTTPServerStatus, copyTextToClipboard, setSkills, editorSessionRef, configRevisionRef,
+      testRequestRef, setProviderTesting, setTestStatus, setTestResult, form, buildProviderPayload,
+      editingProvider, providers, invalidateProviderTest, refreshProviderDirty, editedFieldsRef,
+      hideSidebar, overlayTheme, activeSection,
+    });
+
+    return (
+        <div ref={modalBodyRef} className="ai-settings-body gonavi-ai-settings-flat" style={{ display: 'flex', gap: 16, padding: '0', height: '100%', minHeight: 0, overflow: 'hidden', position: 'relative', boxSizing: 'border-box' }}>
+            {messageContextHolder}
+            {modalContextHolder}
+            {hideSidebar ? null : (
+            <AISettingsSidebar
+                activeSection={activeSection}
+                darkMode={darkMode}
+                overlayTheme={overlayTheme}
+                onSelectSection={(nextSection) => {
+                    if (nextSection !== activeSection) withAISettingsLeaveGuard(confirmProviderLeave, () => applySection(nextSection));
+                }}
+            />
+            )}
+            <div
+                ref={settingsContentScrollRef}
+                className="gonavi-ai-settings-content"
+                style={{ flex: 1, minWidth: 0, minHeight: 0, overflowY: activeSection === 'providers' || activeSection === 'request_events' ? 'hidden' : 'auto', overflowX: 'hidden', overscrollBehavior: 'contain', padding: '0 6px 8px 0' }}
+            >
+                {renderSectionPanel('providers', (
+                    <AISettingsProvidersSection
+                        treeHostedView={hideSidebar ? providersView : undefined}
+                        onOpenWorkspaceView={hideSidebar ? () => onProvidersViewChange?.('workspace') : undefined}
+                        onCloseHost={hideSidebar ? onCloseHost : undefined}
+                        providers={providers}
+                        activeProviderId={activeProviderId}
+                        pendingProviderId={pendingProviderId}
+                        providersLoading={providersLoading}
+                        loadError={providersLoadError}
+                        onReloadProviders={() => void loadProviders()}
+                        editingProvider={editingProvider}
+                        editorSessionKey={editorSessionRef.current}
+                        isEditing={isEditing}
+                        form={form}
+                        providerPresets={localizedProviderPresets}
+                        watchedPresetKey={watchedPresetKey}
+                        watchedApiFormat={watchedApiFormat}
+                        loading={providerSaving}
+                        testing={providerTesting}
+                        testStatus={testStatus}
+                        testResult={testResult}
+                        onValuesChange={handleProviderValuesChange}
+                        onCLIDefaults={handleCLIDefaults}
+                        primaryPasswordVisible={primaryPasswordVisible}
+                        darkMode={darkMode}
+                        overlayTheme={overlayTheme}
+                        cardBg={cardBg}
+                        cardBorder={cardBorder}
+                        onPrimaryPasswordVisibleChange={setPrimaryPasswordVisible}
+                        resolveProviderPreset={matchLocalizedProviderPreset}
+                        resolvePresetByKey={findLocalizedPreset}
+                        onAddProvider={handleAddProvider}
+                        onEditProvider={handleEditProvider}
+                        onDeleteProvider={handleDeleteProvider}
+                        onSetActiveProvider={handleSetActive}
+                        onCancelEdit={handleCancelProviderEdit}
+                        onPresetChange={handlePresetChange}
+                        onConnectionModeChange={handleProviderConnectionModeChange}
+                        onCopyPartnerCode={(code) => copyTextToClipboard(code)}
+                        onApplyPartnerBaseUrl={handleApplyPartnerBaseUrl}
+                        onSyncProviderModels={handleSyncProviderModels}
+                        onAuthModeChange={handleProviderAuthModeChange}
+                        onTestProvider={handleTestProvider}
+                        onSaveProvider={() => handleSaveProvider()}
+                        onSaveProviderAsCopy={() => handleSaveProvider('copy')}
+                        saveMode={providerSaveMode}
+                        dirty={providerDirty}
+                    />
+                ))}
+                {(['analysis', 'request_events', 'image_recognition'] as const).map((section) => renderSectionPanel(section, (
+                    <AISettingsInsightSection
+                        section={section}
+                        active={active && activeSection === section}
+                        providers={providers}
+                        overlayTheme={overlayTheme}
+                        cardBg={cardBg}
+                        cardBorder={cardBorder}
+                    />
+                )))}
+                {renderSectionPanel('safety', (
+                    <AISettingsSafetySection
+                        safetyLevel={safetyLevel}
+                        darkMode={darkMode}
+                        overlayTheme={overlayTheme}
+                        cardBg={cardBg}
+                        cardBorder={cardBorder}
+                        onChange={handleSafetyChange}
+                        resultMaskingSettings={resultMaskingSettings}
+                        resultMaskingLoading={resultMaskingLoading}
+                        resultMaskingSaving={resultMaskingSaving}
+                        resultMaskingLoadError={resultMaskingLoadError}
+                        resultMaskingSaveError={resultMaskingSaveError}
+                        onResultMaskingChange={setResultMaskingSettings}
+                        onSaveResultMasking={() => void handleSaveResultMasking()}
+                        onReloadResultMasking={() => void loadConfig()}
+                    />
+                ))}
+                {renderSectionPanel('context', (
+                    <AISettingsContextSection
+                        contextLevel={contextLevel}
+                        openMode={aiChatOpenMode}
+                        darkMode={darkMode}
+                        overlayTheme={overlayTheme}
+                        cardBg={cardBg}
+                        cardBorder={cardBorder}
+                        onChange={handleContextChange}
+                        onOpenModeChange={(mode) => {
+                            setAIChatOpenMode(mode);
+                            void messageApi.success(
+                                mode === 'detached'
+                                    ? t('ai_settings.open_mode.message.detached')
+                                    : t('ai_settings.open_mode.message.dock'),
+                            );
+                        }}
+                    />
+                ))}
+                {renderSectionPanel('run_policy', (
+                    <AISettingsRunPolicySection
+                        policy={runPolicy}
+                        runtime={runRuntime}
+                        loading={runPolicyLoading}
+                        saving={runPolicySaving}
+                        error={runPolicyError}
+                        ledgerState={ledgerState}
+                        overlayTheme={overlayTheme}
+                        inputBg={inputBg}
+                        onChange={setRunPolicy}
+                        onRuntimeChange={setRunRuntime}
+                        onReload={handleReloadRunPolicy}
+                        onSave={() => void handleSaveRunPolicy()}
+                    />
+                ))}
+                {renderSectionPanel('mcp', (
+                    <AISettingsMCPSection
+                        mcpClientStatuses={mcpClientStatuses}
+                        selectedMCPClient={selectedMCPClient}
+                        selectedMCPClientStatus={selectedMCPClientStatus}
+                        selectedMCPClientCommandText={selectedMCPClientCommandText}
+                        mcpHTTPServerStatus={mcpHTTPServerStatus}
+                        mcpHTTPServerDraft={mcpHTTPServerDraft}
+                        safetyLevel={safetyLevel}
+                        mcpServers={mcpServers}
+                        mcpTools={mcpTools}
+                        darkMode={darkMode}
+                        overlayTheme={overlayTheme}
+                        cardBg={cardBg}
+                        cardBorder={cardBorder}
+                        inputBg={inputBg}
+                        loading={loading}
+                        mcpClientStatusLoading={mcpClientStatusLoading}
+                        mcpHTTPServerLoading={mcpHTTPServerLoading}
+                        onUpdateHTTPServerDraft={handleUpdateMCPHTTPServerDraft}
+                        onToggleHTTPServer={handleToggleMCPHTTPServer}
+                        onCopyHTTPServerURL={() => void handleCopyMCPHTTPServerURL()}
+                        onCopyHTTPServerAuthorization={() => void handleCopyMCPHTTPServerAuthorization()}
+                        onSelectClient={handleSelectMCPClient}
+                        onRefreshStatus={() => void loadMCPClientStatuses()}
+                        onCopyConfigPath={() => void handleCopySelectedMCPConfigPath()}
+                        onCopyLaunchCommand={() => void handleCopySelectedMCPLaunchCommand()}
+                        onInstallSelectedClient={handleInstallSelectedMCPClient}
+                        onUpdateStaleClients={handleUpdateStaleMCPClients}
+                        onAddServer={handleAddMCPServer}
+                        onUpdateServerDraft={updateMCPServerDraft}
+                        onTestServer={handleTestMCPServer}
+                        onSaveServer={handleSaveMCPServer}
+                        onDeleteServer={handleDeleteMCPServer}
+                    />
+                ))}
+                {renderSectionPanel('skills', (
+                    <AISettingsSkillsSection active={active && activeSection === 'skills'}
+                        skills={skills}
+                        skillRequiredToolOptions={skillRequiredToolOptions}
+                        overlayTheme={overlayTheme}
+                        cardBg={cardBg}
+                        cardBorder={cardBorder}
+                        inputBg={inputBg}
+                        loading={loading}
+                        onAddSkill={handleAddSkill}
+                        onUpdateSkillDraft={updateSkillDraft}
+                        onSaveSkill={handleSaveSkill}
+                        onDeleteSkill={handleDeleteSkill}
+                    />
+                ))}
+                {renderSectionPanel('tools', (
+                    <AIBuiltinToolsCatalog
+                        darkMode={darkMode}
+                        overlayTheme={overlayTheme}
+                        cardBg={cardBg}
+                        cardBorder={cardBorder}
+                    />
+                ))}
+                {renderSectionPanel('prompts', (
+                    <AISettingsPromptsSection
+                        builtinPrompts={builtinPrompts}
+                        userPromptSettings={userPromptSettings}
+                        overlayTheme={overlayTheme}
+                        cardBg={cardBg}
+                        cardBorder={cardBorder}
+                        inputBg={inputBg}
+                        darkMode={darkMode}
+                        loading={loading}
+                        onChangeUserPrompt={(key, value) => setUserPromptSettings((prev) => ({
+                            ...prev,
+                            [key]: value,
+                        }))}
+                        onSave={handleSaveUserPromptSettings}
+                    />
+                ))}
+            </div>
+        </div>
+    );
 };
 
-const SAFETY_OPTIONS: { label: string; value: AISafetyLevel; desc: string; color: string; icon: string }[] = [
-    { label: '只读模式', value: 'readonly', desc: 'AI 仅可执行 SELECT 等查询操作，最安全', color: '#22c55e', icon: '🔒' },
-    { label: '读写模式', value: 'readwrite', desc: 'AI 可执行 INSERT/UPDATE/DELETE，危险操作需二次确认', color: '#f59e0b', icon: '⚠️' },
-    { label: '完全模式', value: 'full', desc: 'AI 可执行所有操作（含 DDL），高危操作自动告警', color: '#ef4444', icon: '🔓' },
-];
+export const AISettingsContent: React.FC<AISettingsContentProps> = (props) => (
+    <AIPluginProviderScope active={props.active}><AISettingsContentInner {...props} /></AIPluginProviderScope>
+);
 
-const CONTEXT_OPTIONS: { label: string; value: AIContextLevel; desc: string; icon: string }[] = [
-    { label: '仅 Schema', value: 'schema_only', desc: '只传递表/列结构信息给 AI', icon: '📋' },
-    { label: '含采样数据', value: 'with_samples', desc: '包含少量采样数据帮助 AI 理解数据特征', icon: '📊' },
-    { label: '含查询结果', value: 'with_results', desc: '传递最近的查询结果作为上下文', icon: '📑' },
-];
-
-const AISettingsModal: React.FC<AISettingsModalProps> = ({ open, onClose, darkMode, overlayTheme, focusProviderId }) => {
-    const [providers, setProviders] = useState<AIProviderConfig[]>([]);
-    const [activeProviderId, setActiveProviderId] = useState<string>('');
-    const [safetyLevel, setSafetyLevel] = useState<AISafetyLevel>('readonly');
-    const [contextLevel, setContextLevel] = useState<AIContextLevel>('schema_only');
-    const [editingProvider, setEditingProvider] = useState<AIProviderConfig | null>(null);
-    const [isEditing, setIsEditing] = useState(false);
-    const [loading, setLoading] = useState(false);
-    const [testStatus, setTestStatus] = useState<'idle' | 'success' | 'error'>('idle');
-    const [builtinPrompts, setBuiltinPrompts] = useState<Record<string, string>>({});
-    const [activeSection, setActiveSection] = useState<'providers' | 'safety' | 'context' | 'prompts' | 'tools'>('providers');
-    const [clearProviderSecret, setClearProviderSecret] = useState(false);
-    const [form] = Form.useForm();
-    const modalBodyRef = useRef<HTMLDivElement>(null);
-
-    // Modal 内部 toast 通知
-    const [messageApi, messageContextHolder] = antdMessage.useMessage({ getContainer: () => modalBodyRef.current || document.body });
-
-    // 主题色
-    const cardBg = darkMode ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.02)';
-    const cardBorder = darkMode ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.06)';
-    const cardHoverBg = darkMode ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.03)';
-    const sectionLabelColor = darkMode ? 'rgba(255,255,255,0.5)' : 'rgba(0,0,0,0.4)';
-    const inputBg = darkMode ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.02)';
-
-    // Hook 必须在组件顶层调用，不能在条件分支内
-    const watchedType = Form.useWatch('type', form);
-    const watchedPresetKey = Form.useWatch('presetKey', form);
-    const watchedApiFormat = Form.useWatch('apiFormat', form) || 'openai';
-    const watchedApiKeyInput = Form.useWatch('apiKey', form);
-
-    const loadConfig = useCallback(async () => {
-        try {
-            const Service = (window as any).go?.aiservice?.Service;
-            if (!Service) { console.warn('[AI] Service not found on window.go'); return; }
-            const [provRes, safeRes, ctxRes, promptsRes] = await Promise.all([
-                Service.AIGetProviders?.() || [],
-                Service.AIGetSafetyLevel?.() || 'readonly',
-                Service.AIGetContextLevel?.() || 'schema_only',
-                Service.AIGetBuiltinPrompts?.() || {},
-            ]);
-            console.log('[AI] AIGetProviders result:', JSON.stringify(provRes), 'isArray:', Array.isArray(provRes));
-            if (Array.isArray(provRes)) {
-                setProviders(provRes);
-                const activeRes = await Service.AIGetActiveProvider?.();
-                console.log('[AI] AIGetActiveProvider result:', activeRes);
-                if (activeRes) setActiveProviderId(activeRes);
-            }
-            if (safeRes) setSafetyLevel(safeRes);
-            if (ctxRes) setContextLevel(ctxRes);
-            if (promptsRes) setBuiltinPrompts(promptsRes);
-        } catch (e) { console.warn('Failed to load AI config', e); }
-    }, []);
-
-    useEffect(() => { if (open) void loadConfig(); }, [open, loadConfig]);
-
-    useEffect(() => {
-        if (!open || !focusProviderId) {
-            return;
-        }
-        if (!providers.some((provider) => provider.id === focusProviderId)) {
-            return;
-        }
-        setActiveSection('providers');
-        setActiveProviderId(focusProviderId);
-    }, [focusProviderId, open, providers]);
-
-    const applyProviderEditorSession = useCallback((session: ProviderEditorSession) => {
-        setEditingProvider(session.editingProvider as AIProviderConfig | null);
-        setIsEditing(session.isEditing);
-        setTestStatus(session.testStatus);
-        setClearProviderSecret(session.clearProviderSecret);
-        form.resetFields();
-        if (session.formValues) {
-            form.setFieldsValue(session.formValues);
-        }
-    }, [form]);
-
-    const resetProviderEditorSession = useCallback(() => {
-        applyProviderEditorSession(buildClosedProviderEditorSession());
-    }, [applyProviderEditorSession]);
-
-    const handleModalClose = useCallback(() => {
-        resetProviderEditorSession();
-        onClose();
-    }, [onClose, resetProviderEditorSession]);
-
-    useEffect(() => {
-        if (!open) {
-            resetProviderEditorSession();
-        }
-    }, [open, resetProviderEditorSession]);
-    const handleAddProvider = () => {
-        const preset = findPreset('openai');
-        applyProviderEditorSession(buildAddProviderEditorSession({
-            presetKey: 'openai',
-            presetBackendType: preset.backendType,
-            presetBaseUrl: preset.defaultBaseUrl,
-            presetModel: preset.defaultModel,
-            presetModels: preset.models,
-            apiFormat: 'openai',
-        }));
-    };
-
-    const handleEditProvider = (p: AIProviderConfig) => {
-        // 尝试根据 baseUrl 和 type 推断 preset
-        const matchedPreset = matchProviderPreset(p);
-        const resolvedTransport = resolvePresetTransport({
-            presetBackendType: matchedPreset.backendType,
-            presetFixedApiFormat: matchedPreset.fixedApiFormat,
-            valuesApiFormat: p.apiFormat,
-        });
-        applyProviderEditorSession(buildEditProviderEditorSession({
-            provider: { ...p, presetKey: matchedPreset.key } as any,
-            formValues: {
-                ...p,
-                type: resolvedTransport.type,
-                models: p.models || [],
-                presetKey: matchedPreset.key,
-                apiFormat: resolvedTransport.apiFormat || p.apiFormat || 'openai',
-            },
-        }));
-    };
-
-    const handleDeleteProvider = async (id: string) => {
-        try {
-            const Service = (window as any).go?.aiservice?.Service;
-            const wasActive = id === activeProviderId;
-            await Service?.AIDeleteProvider?.(id);
-            await loadConfig();
-            // 合并提示：删除的是当前激活的供应商时，附带自动切换信息
-            if (wasActive) {
-                const newProviders: any[] = await Service?.AIGetProviders?.() || [];
-                if (newProviders.length > 0) {
-                    const newActiveName = newProviders[0]?.name || '下一个供应商';
-                    void messageApi.success(`已删除，自动切换到「${newActiveName}」`);
-                } else {
-                    void messageApi.success('已删除');
-                }
-            } else {
-                void messageApi.success('已删除');
-            }
-            window.dispatchEvent(new CustomEvent('gonavi:ai:provider-changed'));
-        } catch (e: any) { void messageApi.error(e?.message || '删除失败'); }
-    };
-
-    const handleSaveProvider = async () => {
-        try {
-            const values = await form.validateFields();
-            setLoading(true);
-            const Service = (window as any).go?.aiservice?.Service;
-            
-            // 构建 payload，处理 model/models 逻辑
-            const preset = findPreset(values.presetKey);
-            const isCustomLike = values.presetKey === 'custom' || values.presetKey === 'ollama';
-            const { model: finalModel, models: resolvedModels } = resolvePresetModelSelection({
-                presetKey: values.presetKey,
-                presetDefaultModel: preset.defaultModel,
-                presetModels: preset.models,
-                valuesModel: values.model,
-                customModels: values.models,
-            });
-            // 内置供应商自动使用 preset label 作为名称
-            const finalName = isCustomLike ? (values.name || preset.label) : preset.label;
-            
-            const finalBaseUrl = resolvePresetBaseURL({
-                presetKey: values.presetKey,
-                presetDefaultBaseUrl: preset.defaultBaseUrl,
-                valuesBaseUrl: values.baseUrl,
-            });
-            const resolvedTransport = resolvePresetTransport({
-                presetBackendType: preset.backendType,
-                presetFixedApiFormat: preset.fixedApiFormat,
-                valuesApiFormat: values.apiFormat,
-            });
-            const secretDraft = resolveProviderSecretDraft({
-                hasSecret: editingProvider?.hasSecret,
-                apiKeyInput: values.apiKey,
-                clearSecret: clearProviderSecret,
-            });
-            const payload = { 
-                ...editingProvider, 
-                ...values, 
-                ...resolvedTransport,
-                name: finalName,
-                apiKey: secretDraft.apiKey,
-                hasSecret: secretDraft.hasSecret,
-                model: finalModel,
-                models: resolvedModels,
-                baseUrl: finalBaseUrl,
-                apiFormat: resolvedTransport.apiFormat,
-            };
-            // 后端 AISaveProvider 统一处理新增和更新，返回 void，失败抛异常
-            await Service?.AISaveProvider?.(payload);
-            void messageApi.success('已保存'); resetProviderEditorSession(); void loadConfig();
-            window.dispatchEvent(new CustomEvent('gonavi:ai:provider-changed'));
-        } catch (e: any) {
-            if (e?.errorFields) { /* antd form validation error, ignore */ }
-            else void messageApi.error(e?.message || '保存失败');
-        } finally { setLoading(false); }
-    };
-
-    const handleSetActive = async (id: string) => {
-        try {
-            const Service = (window as any).go?.aiservice?.Service;
-            await Service?.AISetActiveProvider?.(id);
-            setActiveProviderId(id); void messageApi.success('已切换');
-            window.dispatchEvent(new CustomEvent('gonavi:ai:provider-changed'));
-        } catch (e: any) { void messageApi.error(e?.message || '切换失败'); }
-    };
-
-    const handleSafetyChange = async (level: AISafetyLevel) => {
-        try {
-            const Service = (window as any).go?.aiservice?.Service;
-            await Service?.AISetSafetyLevel?.(level);
-            setSafetyLevel(level);
-        } catch (e) { /* ignore */ }
-    };
-
-    const handleContextChange = async (level: AIContextLevel) => {
-        try {
-            const Service = (window as any).go?.aiservice?.Service;
-            await Service?.AISetContextLevel?.(level);
-            setContextLevel(level);
-        } catch (e) { /* ignore */ }
-    };
-
-    const handleTestProvider = async () => {
-        try {
-            const values = await form.validateFields();
-            setLoading(true);
-            setTestStatus('idle');
-            const Service = (window as any).go?.aiservice?.Service;
-            const preset = findPreset(values.presetKey || 'openai');
-            const finalBaseUrl = resolvePresetBaseURL({
-                presetKey: values.presetKey || 'openai',
-                presetDefaultBaseUrl: preset.defaultBaseUrl,
-                valuesBaseUrl: values.baseUrl,
-            });
-            const { model: finalModel, models: resolvedModels } = resolvePresetModelSelection({
-                presetKey: values.presetKey || 'openai',
-                presetDefaultModel: preset.defaultModel,
-                presetModels: preset.models,
-                valuesModel: values.model,
-                customModels: values.models,
-            });
-            const resolvedTransport = resolvePresetTransport({
-                presetBackendType: preset.backendType,
-                presetFixedApiFormat: preset.fixedApiFormat,
-                valuesApiFormat: values.apiFormat,
-            });
-            const secretDraft = resolveProviderSecretDraft({
-                hasSecret: editingProvider?.hasSecret,
-                apiKeyInput: values.apiKey,
-                clearSecret: clearProviderSecret,
-            });
-            if (secretDraft.mode === 'clear') {
-                throw new Error('测试连接前请填写新的 API Key，或取消清除已保存密钥');
-            }
-            const res = await Service?.AITestProvider?.({
-                ...editingProvider,
-                ...values,
-                ...resolvedTransport,
-                apiKey: secretDraft.apiKey,
-                hasSecret: secretDraft.hasSecret,
-                baseUrl: finalBaseUrl,
-                model: finalModel,
-                models: resolvedModels,
-                maxTokens: Number(values.maxTokens) || 4096,
-                temperature: Number(values.temperature) ?? 0.7,
-                apiFormat: resolvedTransport.apiFormat,
-            });
-            if (res?.success) { setTestStatus('success'); void messageApi.success('连接成功'); }
-            else { setTestStatus('error'); void messageApi.error(`测试失败: ${res?.message || '未知错误'}`); }
-        } catch (e: any) { setTestStatus('error'); void messageApi.error(e?.message || '测试失败'); }
-        finally { setLoading(false); }
-    };
-
-    const handlePresetChange = (presetKey: string) => {
-        const preset = findPreset(presetKey);
-        const resolvedTransport = resolvePresetTransport({
-            presetBackendType: preset.backendType,
-            presetFixedApiFormat: preset.fixedApiFormat,
-            valuesApiFormat: form.getFieldValue('apiFormat'),
-        });
-        form.setFieldsValue({
-            presetKey,
-            type: resolvedTransport.type,
-            apiFormat: resolvedTransport.apiFormat || 'openai',
-            baseUrl: preset.defaultBaseUrl,
-            model: preset.defaultModel,
-        });
-    };
-
-    // ---- 字段装饰器样式 ----
-    const fieldGroupStyle: React.CSSProperties = {
-        padding: '14px 16px', borderRadius: 12, border: `1px solid ${cardBorder}`,
-        background: cardBg, marginBottom: 12,
-    };
-    const fieldLabelStyle: React.CSSProperties = {
-        fontSize: 13, fontWeight: 700, textTransform: 'uppercase' as const, letterSpacing: '0.08em',
-        color: sectionLabelColor, marginBottom: 10, display: 'flex', alignItems: 'center', gap: 6,
-    };
-
-    // ===== Provider 列表 =====
-    const renderProviderList = () => (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            {providers.length === 0 && (
-                <div style={{
-                    textAlign: 'center', padding: '36px 20px', color: overlayTheme.mutedText, fontSize: 14,
-                    border: `1px dashed ${cardBorder}`, borderRadius: 14, background: cardBg,
-                }}>
-                    <RobotOutlined style={{ fontSize: 32, marginBottom: 12, opacity: 0.3, display: 'block' }} />
-                    暂未配置模型供应商<br />
-                    <span style={{ fontSize: 13, opacity: 0.6 }}>添加一个以开始使用 AI 助手</span>
-                </div>
-            )}
-            {providers.map(p => {
-                const matchedPreset = matchProviderPreset(p);
-                const isActive = p.id === activeProviderId;
-                return (
-                    <div key={p.id} onClick={() => handleSetActive(p.id)} style={{
-                        padding: '14px 16px', borderRadius: 14, cursor: 'pointer', transition: 'all 0.2s ease',
-                        border: `1.5px solid ${isActive ? overlayTheme.selectedText : cardBorder}`,
-                        background: isActive ? overlayTheme.selectedBg : cardBg,
-                        display: 'flex', alignItems: 'center', gap: 14,
-                    }}>
-                        <div style={{
-                            width: 36, height: 36, borderRadius: 10, display: 'grid', placeItems: 'center',
-                            background: isActive ? overlayTheme.iconBg : (darkMode ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.02)'),
-                            color: isActive ? overlayTheme.iconColor : overlayTheme.mutedText, 
-                            fontSize: 18, flexShrink: 0, transition: 'all 0.2s ease',
-                        }}>
-                            {matchedPreset.icon || <ApiOutlined />}
-                        </div>
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                            <div style={{ fontWeight: 700, fontSize: 14, color: overlayTheme.titleText, display: 'flex', alignItems: 'center', gap: 8 }}>
-                                {p.name || p.type}
-                                {isActive && <CheckOutlined style={{ color: overlayTheme.iconColor, fontSize: 13 }} />}
-                            </div>
-                            <div style={{ fontSize: 12, color: overlayTheme.mutedText, marginTop: 4, display: 'flex', alignItems: 'center', gap: 6 }}>
-                                <span>{matchedPreset.label}</span>
-                                <span style={{ opacity: 0.4 }}>·</span>
-                                <span style={{ fontFamily: 'monospace', fontSize: 12 }}>{p.model || '未选择模型'}</span>
-                            </div>
-                        </div>
-                        <Space size={2}>
-                            <Tooltip title="编辑">
-                                <Button type="text" size="small" icon={<EditOutlined />}
-                                    onClick={e => { e.stopPropagation(); handleEditProvider(p); }}
-                                    style={{ color: overlayTheme.mutedText }} />
-                            </Tooltip>
-                            <Popconfirm title="确认删除？" onConfirm={() => handleDeleteProvider(p.id)}
-                                okButtonProps={{ danger: true }} okText="删除" cancelText="取消">
-                                <Button type="text" size="small" icon={<DeleteOutlined />} danger
-                                    onClick={e => e.stopPropagation()} />
-                            </Popconfirm>
-                        </Space>
-                    </div>
-                );
-            })}
-            <Button type="dashed" icon={<PlusOutlined />} onClick={handleAddProvider}
-                style={{ borderRadius: 12, height: 42, borderColor: darkMode ? 'rgba(255,255,255,0.12)' : undefined }}>
-                添加模型供应商
-            </Button>
-        </div>
-    );
-
-    // ===== Provider 编辑表单 =====
-    const renderProviderForm = () => {
-        const presetKeyFromForm = watchedPresetKey || (editingProvider as any)?.presetKey || 'openai';
-        return (
-            <div>
-                {/* 顶部返回 */}
-                <div style={{ marginBottom: 16, display: 'flex', alignItems: 'center', gap: 10 }}>
-                    <Button size="small" onClick={resetProviderEditorSession}
-                        style={{ borderRadius: 8 }}>← 返回</Button>
-                    <span style={{ fontWeight: 700, fontSize: 16, color: overlayTheme.titleText }}>
-                        {editingProvider?.id ? '编辑模型供应商' : '添加模型供应商'}
-                    </span>
-                </div>
-
-                <Form form={form} layout="vertical" size="small">
-                    {/* Provider 类型选择 - 卡片式 */}
-                    <div style={fieldGroupStyle}>
-                        <div style={fieldLabelStyle}>
-                            <AppstoreOutlined style={{ fontSize: 14 }} /> 服务类型
-                        </div>
-                        <Form.Item name="presetKey" noStyle>
-                            <div style={PROVIDER_PRESET_GRID_STYLE}>
-                                {PROVIDER_PRESETS.map(pt => (
-                                    <div key={pt.key} onClick={() => { form.setFieldValue('presetKey', pt.key); handlePresetChange(pt.key); }}
-                                        style={{
-                                            ...PROVIDER_PRESET_CARD_BASE_STYLE,
-                                            border: `1.5px solid ${presetKeyFromForm === pt.key ? overlayTheme.selectedText : 'transparent'}`,
-                                            background: presetKeyFromForm === pt.key ? overlayTheme.selectedBg : (darkMode ? 'rgba(255,255,255,0.02)' : 'rgba(255,255,255,0.72)'),
-                                            boxShadow: presetKeyFromForm === pt.key ? 'none' : (darkMode ? 'inset 0 0 0 1px rgba(255,255,255,0.028)' : 'inset 0 0 0 1px rgba(16,24,40,0.03)'),
-                                        }}>
-                                        <div style={{
-                                            color: presetKeyFromForm === pt.key ? overlayTheme.iconColor : overlayTheme.mutedText,
-                                            fontSize: 18, marginTop: 2, transition: 'all 0.2s ease', flexShrink: 0,
-                                        }}>
-                                            {pt.icon}
-                                        </div>
-                                        <div style={PROVIDER_PRESET_CARD_CONTENT_STYLE}>
-                                            <div style={{ ...PROVIDER_PRESET_CARD_TITLE_STYLE, fontSize: 13, fontWeight: 700, color: overlayTheme.titleText, lineHeight: 1.3 }}>{pt.label}</div>
-                                            <div style={{ ...PROVIDER_PRESET_CARD_DESCRIPTION_STYLE, fontSize: 12, color: overlayTheme.mutedText, lineHeight: 1.4 }}>{pt.desc}</div>
-                                        </div>
-                                    </div>
-                                ))}
-                            </div>
-                        </Form.Item>
-                        <Form.Item name="type" hidden><Input /></Form.Item>
-                    </div>
-
-                    {/* 基本信息 - 仅自定义/Ollama 显示 */}
-                    {(presetKeyFromForm === 'custom' || presetKeyFromForm === 'ollama') && (
-                        <div style={{ ...fieldGroupStyle, marginTop: 16 }}>
-                            <div style={fieldLabelStyle}>
-                                <RobotOutlined style={{ fontSize: 14 }} /> 基本信息
-                            </div>
-                            
-                            <Form.Item label={<span style={{ fontWeight: 500, color: overlayTheme.titleText }}>供应商名称</span>} name="name" rules={[{ required: true, message: '请输入名称' }]} style={{ marginBottom: 16 }}>
-                                <Input placeholder="例如：我的自建 OpenAI / 专属大模型"
-                                    size="middle"
-                                    style={{ borderRadius: 8, background: inputBg, border: `1px solid ${cardBorder}` }} />
-                            </Form.Item>
-                            
-                            {presetKeyFromForm === 'custom' && (
-                                <Form.Item label={<span style={{ fontWeight: 500, color: overlayTheme.titleText }}>API 格式</span>} name="apiFormat" style={{ marginBottom: 16 }}>
-                                    <div style={{ 
-                                        display: 'inline-flex', padding: 4, background: darkMode ? 'rgba(0,0,0,0.2)' : 'rgba(0,0,0,0.04)', 
-                                        borderRadius: 8, gap: 4 
-                                    }}>
-                                        {[{ value: 'openai', label: 'OpenAI' }, { value: 'anthropic', label: 'Anthropic' }, { value: 'gemini', label: 'Gemini' }, { value: 'claude-cli', label: 'Claude CLI' }].map(fmt => (
-                                            <div
-                                                key={fmt.value}
-                                                onClick={() => form.setFieldsValue({ apiFormat: fmt.value })}
-                                                style={{
-                                                    padding: '6px 16px', borderRadius: 6, fontSize: 13, fontWeight: watchedApiFormat === fmt.value ? 600 : 500, cursor: 'pointer',
-                                                    background: watchedApiFormat === fmt.value ? (darkMode ? '#374151' : '#ffffff') : 'transparent',
-                                                    color: watchedApiFormat === fmt.value ? overlayTheme.titleText : overlayTheme.mutedText,
-                                                    boxShadow: watchedApiFormat === fmt.value ? '0 1px 3px rgba(0,0,0,0.1)' : 'none',
-                                                    transition: 'all 0.2s ease',
-                                                }}
-                                            >
-                                                {fmt.label}
-                                            </div>
-                                        ))}
-                                    </div>
-                                </Form.Item>
-                            )}
-                            
-                            <Form.Item label={<span style={{ fontWeight: 500, color: overlayTheme.titleText }}>可用模型列表（可选配置）</span>} name="models" style={{ marginBottom: 0 }}>
-                                <Select mode="tags" size="middle" placeholder="配置指定的模型ID，留空则默认去服务端拉取" style={{ width: '100%' }} />
-                            </Form.Item>
-                        </div>
-                    )}
-                    <Form.Item name="model" hidden><Input /></Form.Item>
-                    <Form.Item name="name" hidden><Input /></Form.Item>
-
-                    {/* 认证信息 */}
-                    <div style={{ ...fieldGroupStyle, marginTop: 16 }}>
-                        <div style={fieldLabelStyle}>
-                            <KeyOutlined style={{ fontSize: 14 }} /> 认证 & 连接
-                        </div>
-                        <Form.Item label={<span style={{ fontWeight: 500, color: overlayTheme.titleText }}>API Key</span>} name="apiKey" rules={[{ validator: (_, value) => { const apiKey = String(value || '').trim(); if (apiKey || clearProviderSecret || editingProvider?.hasSecret) { return Promise.resolve(); } return Promise.reject(new Error('请输入 API Key')); } }]} style={{ marginBottom: editingProvider?.hasSecret ? 8 : 16 }}>
-                            <Input.Password placeholder={editingProvider?.hasSecret ? '留空表示继续沿用已保存密钥' : 'sk-... / 你的 API Key'}
-                                size="middle"
-                                style={{ borderRadius: 8, background: inputBg, border: `1px solid ${cardBorder}` }} />
-                        </Form.Item>
-                        {editingProvider?.hasSecret && (
-                            <div style={{ marginBottom: 16, padding: '10px 12px', borderRadius: 10, border: `1px solid ${cardBorder}`, background: cardBg }}>
-                                <div style={{ fontSize: 12, color: overlayTheme.mutedText, lineHeight: 1.6, marginBottom: 8 }}>
-                                    当前已保存 API Key。留空表示继续沿用，输入新值表示替换。
-                                </div>
-                                <Checkbox
-                                    checked={clearProviderSecret}
-                                    disabled={String(watchedApiKeyInput || '').trim() !== ''}
-                                    onChange={(event) => setClearProviderSecret(event.target.checked)}
-                                >
-                                    清除已保存 API Key
-                                </Checkbox>
-                            </div>
-                        )}
-
-                        {(presetKeyFromForm === 'custom' || presetKeyFromForm === 'ollama') && (
-                            <Form.Item label={<span style={{ fontWeight: 500, color: overlayTheme.titleText }}>API Endpoint (URL)</span>} name="baseUrl" rules={[{ required: true, message: '请输入有效的接口地址' }]} style={{ marginBottom: 0 }}>
-                                <Input placeholder={findPreset(presetKeyFromForm).defaultBaseUrl || 'https://...'}
-                                    size="middle"
-                                    suffix={<LinkOutlined style={{ color: overlayTheme.mutedText }} />}
-                                    style={{ borderRadius: 8, background: inputBg, border: `1px solid ${cardBorder}` }} />
-                            </Form.Item>
-                        )}
-                    </div>
-
-
-
-                    {/* 操作按钮 */}
-                    <div style={{
-                        display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 12, paddingTop: 16,
-                        borderTop: `1px solid ${cardBorder}`, paddingBottom: 24,
-                    }}>
-                        <Button onClick={handleTestProvider} loading={loading} style={{ borderRadius: 10 }}
-                            icon={testStatus === 'success' ? <CheckOutlined style={{ color: '#22c55e' }} /> : undefined}>
-                            {testStatus === 'success' ? '连接正常' : testStatus === 'error' ? '重新测试' : '测试连接'}
-                        </Button>
-                        <Button type="primary" onClick={handleSaveProvider} loading={loading}
-                            style={{ borderRadius: 10, fontWeight: 600 }}>
-                            保存
-                        </Button>
-                    </div>
-                </Form>
-            </div>
-        );
-    };
-
-    // ===== 安全控制 =====
-    const renderSafetySettings = () => (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div style={{ fontSize: 13, color: overlayTheme.mutedText, marginBottom: 8 }}>
-                控制 AI 可执行的 SQL 操作类型，保护数据安全
-            </div>
-            {SAFETY_OPTIONS.map(opt => {
-                const active = safetyLevel === opt.value;
-                return (
-                    <div key={opt.value} onClick={() => handleSafetyChange(opt.value)} style={{
-                        padding: '14px 16px', borderRadius: 14, cursor: 'pointer', transition: 'all 0.2s ease',
-                        border: `1.5px solid ${active ? (opt.color === '#ef4444' ? opt.color : overlayTheme.selectedText) : cardBorder}`,
-                        background: active ? (opt.color === '#ef4444' ? `${opt.color}15` : overlayTheme.selectedBg) : cardBg,
-                        display: 'flex', alignItems: 'flex-start', gap: 14,
-                    }}>
-                        <div style={{
-                            width: 36, height: 36, borderRadius: 10, display: 'grid', placeItems: 'center', fontSize: 18, flexShrink: 0,
-                            background: active ? (opt.color === '#ef4444' ? `${opt.color}25` : overlayTheme.iconBg) : (darkMode ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.03)'),
-                            color: active ? (opt.color === '#ef4444' ? opt.color : overlayTheme.iconColor) : overlayTheme.mutedText,
-                            transition: 'all 0.2s ease',
-                        }}>
-                            {opt.icon}
-                        </div>
-                        <div style={{ flex: 1 }}>
-                            <div style={{ fontWeight: 700, fontSize: 14, color: overlayTheme.titleText, display: 'flex', alignItems: 'center', gap: 8 }}>
-                                {opt.label}
-                                {active && <CheckOutlined style={{ color: opt.color === '#ef4444' ? opt.color : overlayTheme.iconColor, fontSize: 14 }} />}
-                            </div>
-                            <div style={{ fontSize: 13, color: overlayTheme.mutedText, marginTop: 4, lineHeight: '1.5' }}>{opt.desc}</div>
-                        </div>
-                    </div>
-                );
-            })}
-        </div>
-    );
-
-    // ===== 上下文级别 =====
-    const renderContextSettings = () => (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-            <div style={{ fontSize: 13, color: overlayTheme.mutedText, marginBottom: 8 }}>
-                控制发送给 AI 的数据库上下文信息量
-            </div>
-            {CONTEXT_OPTIONS.map(opt => {
-                const active = contextLevel === opt.value;
-                return (
-                    <div key={opt.value} onClick={() => handleContextChange(opt.value)} style={{
-                        padding: '14px 16px', borderRadius: 14, cursor: 'pointer', transition: 'all 0.2s ease',
-                        border: `1.5px solid ${active ? overlayTheme.selectedText : cardBorder}`,
-                        background: active ? overlayTheme.selectedBg : cardBg,
-                        display: 'flex', alignItems: 'flex-start', gap: 14,
-                    }}>
-                        <div style={{
-                            width: 36, height: 36, borderRadius: 10, display: 'grid', placeItems: 'center', fontSize: 18, flexShrink: 0,
-                            background: active ? overlayTheme.iconBg : (darkMode ? 'rgba(255,255,255,0.04)' : 'rgba(0,0,0,0.03)'),
-                            color: active ? overlayTheme.iconColor : overlayTheme.mutedText,
-                            transition: 'all 0.2s ease',
-                        }}>
-                            {opt.icon}
-                        </div>
-                        <div style={{ flex: 1 }}>
-                            <div style={{ fontWeight: 700, fontSize: 14, color: overlayTheme.titleText, display: 'flex', alignItems: 'center', gap: 8 }}>
-                                {opt.label}
-                                {active && <CheckOutlined style={{ color: overlayTheme.iconColor, fontSize: 14 }} />}
-                            </div>
-                            <div style={{ fontSize: 13, color: overlayTheme.mutedText, marginTop: 4, lineHeight: '1.5' }}>{opt.desc}</div>
-                        </div>
-                    </div>
-                );
-            })}
-        </div>
-    );
-
-    const renderBuiltinPrompts = () => (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <div style={{ fontSize: 13, color: overlayTheme.mutedText, marginBottom: 4 }}>
-                以下为当前版本 GoNavi 预设的底层 AI 提示词（只读）。它们会被动态注入到对应场景的请求上下文中。
-            </div>
-            {Object.entries(builtinPrompts).map(([title, promptText]) => (
-                <div key={title} style={{
-                    padding: '12px', borderRadius: 12, border: `1px solid ${cardBorder}`, background: cardBg,
-                }}>
-                    <div style={{ fontWeight: 700, fontSize: 14, color: overlayTheme.titleText, marginBottom: 8, display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <RobotOutlined style={{ color: overlayTheme.iconColor }} /> {title}
-                    </div>
-                    <div style={{
-                        background: darkMode ? 'rgba(0,0,0,0.2)' : 'rgba(255,255,255,0.8)',
-                        padding: '10px 12px', borderRadius: 8, fontSize: 13, color: overlayTheme.mutedText,
-                        whiteSpace: 'pre-wrap', fontFamily: 'monospace', lineHeight: 1.5,
-                        userSelect: 'text', border: darkMode ? '1px solid rgba(255,255,255,0.03)' : '1px solid rgba(0,0,0,0.02)'
-                    }}>
-                        {promptText}
-                    </div>
-                </div>
-            ))}
-        </div>
-    );
-
-    const BUILTIN_TOOLS_INFO = [
-        { name: 'get_connections', icon: '🔗', desc: '获取所有可用的数据库连接', detail: '返回连接 ID、名称、类型 (MySQL/PostgreSQL 等) 和 Host 地址。AI 根据返回信息决定优先探索哪个连接。', params: '无参数' },
-        { name: 'get_databases', icon: '🗄️', desc: '获取指定连接下的所有数据库', detail: '传入 connectionId，返回该连接下的数据库/Schema 名称列表。', params: 'connectionId: 连接 ID' },
-        { name: 'get_tables', icon: '📋', desc: '获取指定数据库下的所有表名', detail: '传入 connectionId 和 dbName，返回表名列表。AI 用它来定位用户提到的目标表。', params: 'connectionId, dbName' },
-        { name: 'get_columns', icon: '🔍', desc: '获取指定表的字段结构', detail: '传入 connectionId、dbName 和 tableName，返回每个字段的名称、类型、是否可空、默认值和注释。AI 在生成 SQL 前必须调用此工具确认真实字段名。', params: 'connectionId, dbName, tableName' },
-        { name: 'get_table_ddl', icon: '📝', desc: '获取表的建表语句 (DDL)', detail: '传入 connectionId、dbName 和 tableName，返回完整的 CREATE TABLE 语句，包含字段定义、索引、约束等信息。', params: 'connectionId, dbName, tableName' },
-        { name: 'execute_sql', icon: '▶️', desc: '执行 SQL 查询并返回结果', detail: '传入 connectionId、dbName 和 sql，在目标数据库上执行 SQL 并返回结果（最多 50 行）。受安全级别控制，只读模式下仅允许 SELECT/SHOW/DESCRIBE。', params: 'connectionId, dbName, sql' },
-    ];
-
-    const renderBuiltinTools = () => (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-            <div style={{ fontSize: 13, color: overlayTheme.mutedText, marginBottom: 4 }}>
-                AI 助手在处理数据库相关问题时，可以自动调用以下内置工具获取真实数据，全程无需人工干预。
-            </div>
-            <div style={{ fontSize: 12, color: overlayTheme.mutedText, opacity: 0.7, padding: '8px 12px', borderRadius: 8, background: cardBg, border: `1px solid ${cardBorder}` }}>
-                💡 工作流程：get_connections → get_databases → get_tables → get_columns → 生成 SQL
-            </div>
-            {BUILTIN_TOOLS_INFO.map(tool => (
-                <div key={tool.name} style={{
-                    padding: '14px 16px', borderRadius: 14, border: `1px solid ${cardBorder}`, background: cardBg,
-                    transition: 'all 0.2s ease',
-                }}>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
-                        <span style={{ fontSize: 20 }}>{tool.icon}</span>
-                        <div>
-                            <div style={{ fontWeight: 700, fontSize: 14, color: overlayTheme.titleText, fontFamily: 'monospace' }}>
-                                {tool.name}
-                            </div>
-                            <div style={{ fontSize: 13, color: overlayTheme.mutedText, marginTop: 2 }}>{tool.desc}</div>
-                        </div>
-                    </div>
-                    <div style={{
-                        fontSize: 13, color: overlayTheme.mutedText, lineHeight: 1.6, padding: '8px 12px',
-                        background: darkMode ? 'rgba(0,0,0,0.15)' : 'rgba(0,0,0,0.02)', borderRadius: 8,
-                    }}>
-                        {tool.detail}
-                    </div>
-                    <div style={{ marginTop: 8, fontSize: 12, color: overlayTheme.mutedText, opacity: 0.7, display: 'flex', alignItems: 'center', gap: 6 }}>
-                        <ToolOutlined style={{ fontSize: 12 }} />
-                        <span>参数：</span>
-                        <code style={{ fontFamily: 'monospace', fontSize: 12, padding: '1px 6px', borderRadius: 4, background: darkMode ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.04)' }}>
-                            {tool.params}
-                        </code>
-                    </div>
-                </div>
-            ))}
-        </div>
-    );
-
+const AISettingsModal: React.FC<AISettingsModalProps> = ({ open, onClose, darkMode, overlayTheme, focusProviderId, onBeforeExternalMCPUse }) => {
+    const { t } = useI18n();
+    const leaveGuardRef = useRef<AISettingsLeaveGuard | null>(null);
+    const registerLeaveGuard = useCallback((guard: AISettingsLeaveGuard | null) => { leaveGuardRef.current = guard; }, []);
     const modalShellStyle = {
         background: overlayTheme.shellBg, border: overlayTheme.shellBorder,
         boxShadow: overlayTheme.shellShadow, backdropFilter: overlayTheme.shellBackdropFilter,
@@ -756,86 +349,36 @@ const AISettingsModal: React.FC<AISettingsModalProps> = ({ open, onClose, darkMo
                         width: 38, height: 38, borderRadius: 12, display: 'grid', placeItems: 'center',
                         background: overlayTheme.iconBg, color: overlayTheme.iconColor, fontSize: 18, flexShrink: 0,
                     }}>
-                        <RobotOutlined />
+                        <AiSparkOutlined />
                     </div>
                     <div>
-                        <div style={{ fontSize: 16, fontWeight: 800, color: overlayTheme.titleText }}>AI 设置</div>
+                        <div style={{ fontSize: 16, fontWeight: 800, color: overlayTheme.titleText }}>{t('ai_settings.title')}</div>
                         <div style={{ marginTop: 3, color: overlayTheme.mutedText, fontSize: 12 }}>
-                            配置 AI 模型、安全级别和上下文选项
+                            {t('ai_settings.subtitle')}
                         </div>
                     </div>
                 </div>
             }
             open={open}
-            onCancel={handleModalClose}
+            onCancel={() => { void withAISettingsLeaveGuard(leaveGuardRef.current, onClose); }}
             footer={null}
-            width={820}
+            width={1080}
             styles={{
                 content: modalShellStyle,
                 header: { background: 'transparent', borderBottom: 'none', paddingBottom: 8 },
                 body: { paddingTop: 8, height: 620, overflow: 'hidden' },
             }}
         >
-              <div ref={modalBodyRef} className="ai-settings-body" style={{ display: 'grid', gridTemplateColumns: '180px minmax(0, 1fr)', gap: 16, padding: '12px 0', height: '100%', minHeight: 0, overflow: 'hidden', alignItems: 'stretch', position: 'relative' }}>
-                  {messageContextHolder}
-                  <div style={{ padding: '0 12px', height: 'fit-content' }}>
-                      <div style={{ marginBottom: 12, fontWeight: 600, color: overlayTheme.titleText }}>设置导航</div>
-                      <div style={{ display: 'grid', gap: 10 }}>
-                          {[
-                              { key: 'providers', title: '模型供应商', description: '配置大模型接口与秘钥', icon: <ApiOutlined /> },
-                              { key: 'safety', title: '安全控制', description: '限制 AI 操作风险级别', icon: <SafetyCertificateOutlined /> },
-                              { key: 'context', title: '上下文', description: '配置携带的数据架构信息', icon: <RobotOutlined /> },
-                              { key: 'tools', title: '内置工具', description: '查看 AI 可调用的数据探针', icon: <ToolOutlined /> },
-                              { key: 'prompts', title: '内置提示词', description: '查看系统预设的底层要求', icon: <ExperimentOutlined /> },
-                          ].map((item) => {
-                              const active = activeSection === item.key;
-                              return (
-                                  <button
-                                      key={item.key}
-                                      type="button"
-                                      onClick={() => setActiveSection(item.key as typeof activeSection)}
-                                      style={{
-                                          textAlign: 'left',
-                                          padding: '12px 14px',
-                                          borderRadius: 12,
-                                          border: `1px solid ${active
-                                              ? (darkMode ? 'rgba(255,214,102,0.3)' : 'rgba(24,144,255,0.24)')
-                                              : (darkMode ? 'rgba(255,255,255,0.08)' : 'rgba(16,24,40,0.08)')}`,
-                                          background: active
-                                              ? (darkMode ? 'linear-gradient(180deg, rgba(255,214,102,0.12) 0%, rgba(255,214,102,0.06) 100%)' : 'linear-gradient(180deg, rgba(24,144,255,0.10) 0%, rgba(24,144,255,0.05) 100%)')
-                                              : (darkMode ? 'rgba(255,255,255,0.02)' : 'rgba(255,255,255,0.72)'),
-                                          color: active ? (darkMode ? '#f5f7ff' : '#162033') : (darkMode ? 'rgba(255,255,255,0.82)' : '#3f4b5e'),
-                                          cursor: 'pointer',
-                                      }}
-                                  >
-                                      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                                          <span style={{ fontSize: 16 }}>{item.icon}</span>
-                                          <span style={{ fontSize: 14, fontWeight: 700 }}>{item.title}</span>
-                                      </div>
-                                      <div style={{ marginTop: 6, fontSize: 12, lineHeight: 1.6, color: active ? (darkMode ? 'rgba(255,255,255,0.68)' : 'rgba(22,32,51,0.68)') : 'rgba(128,128,128,0.7)' }}>
-                                          {item.description}
-                                      </div>
-                                  </button>
-                              );
-                          })}
-                      </div>
-                  </div>
-                  <div style={{ minWidth: 0, minHeight: 0, height: '100%', overflowY: 'auto', overflowX: 'hidden', paddingRight: 8, paddingBottom: 28 }}>
-                      {activeSection === 'providers' && (isEditing ? renderProviderForm() : renderProviderList())}
-                      {activeSection === 'safety' && renderSafetySettings()}
-                      {activeSection === 'context' && renderContextSettings()}
-                      {activeSection === 'tools' && renderBuiltinTools()}
-                      {activeSection === 'prompts' && renderBuiltinPrompts()}
-                  </div>
-              </div>
+              <AISettingsContent
+                active={open}
+                darkMode={darkMode}
+                overlayTheme={overlayTheme}
+                focusProviderId={focusProviderId}
+                onBeforeExternalMCPUse={onBeforeExternalMCPUse}
+                onLeaveGuardChange={registerLeaveGuard}
+              />
         </Modal>
     );
 };
 
 export default AISettingsModal;
-
-
-
-
-
-

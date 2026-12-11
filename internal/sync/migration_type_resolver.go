@@ -10,14 +10,28 @@ func normalizeMigrationDBType(dbType string) string {
 	switch normalized {
 	case "doris":
 		return "diros"
+	case "goldendb", "greatdb", "gdb":
+		return "mysql"
 	case "postgresql":
 		return "postgres"
+	case "mssql", "sql_server", "sql-server":
+		return "sqlserver"
+	case "kingbase8", "kingbasees", "kingbasev8":
+		return "kingbase"
+	case "opengauss", "open_gauss", "open-gauss":
+		return "opengauss"
+	case "gaussdb", "gauss_db", "gauss-db":
+		return "gaussdb"
+	case "intersystems", "intersystemsiris", "inter-systems", "inter-systems-iris":
+		return "iris"
+	case "cache", "caché", "intersystems cache", "intersystems caché", "intersystems-cache", "intersystems-caché", "intersystemscache", "intersystemscaché", "inter-systems-cache", "inter-systems-caché", "intersystems-cache-database", "cache-db", "cachedb":
+		return "iris"
 	case "dm", "dm8":
 		return "dameng"
 	case "sqlite3":
 		return "sqlite"
 	default:
-		return normalized
+		return registryMigrationDBType(normalized)
 	}
 }
 
@@ -31,6 +45,16 @@ func resolveMigrationDBType(config connection.ConnectionConfig) string {
 	switch driver {
 	case "postgresql", "postgres", "pg", "pq", "pgx":
 		return "postgres"
+	case "mssql", "sqlserver", "sql_server", "sql-server":
+		return "sqlserver"
+	case "opengauss", "open_gauss", "open-gauss":
+		return "opengauss"
+	case "gaussdb", "gauss_db", "gauss-db":
+		return "gaussdb"
+	case "intersystems", "intersystemsiris", "inter-systems", "inter-systems-iris", "iris":
+		return "iris"
+	case "cache", "caché", "intersystems cache", "intersystems caché", "intersystems-cache", "intersystems-caché", "intersystemscache", "intersystemscaché", "inter-systems-cache", "inter-systems-caché", "intersystems-cache-database", "cache-db", "cachedb":
+		return "iris"
 	case "dm", "dameng", "dm8":
 		return "dameng"
 	case "sqlite3", "sqlite":
@@ -39,12 +63,16 @@ func resolveMigrationDBType(config connection.ConnectionConfig) string {
 		return "sphinx"
 	case "diros", "doris":
 		return "diros"
+	case "starrocks":
+		return "starrocks"
 	case "kingbase", "kingbase8", "kingbasees", "kingbasev8":
 		return "kingbase"
 	case "highgo":
 		return "highgo"
 	case "vastbase":
 		return "vastbase"
+	case "oceanbase":
+		return "oceanbase"
 	case "mysql", "mysql2":
 		return "mysql"
 	case "mariadb":
@@ -52,6 +80,10 @@ func resolveMigrationDBType(config connection.ConnectionConfig) string {
 	}
 
 	switch {
+	case strings.Contains(driver, "opengauss"), strings.Contains(driver, "open_gauss"), strings.Contains(driver, "open-gauss"):
+		return "opengauss"
+	case strings.Contains(driver, "gaussdb"), strings.Contains(driver, "gauss_db"), strings.Contains(driver, "gauss-db"):
+		return "gaussdb"
 	case strings.Contains(driver, "postgres"):
 		return "postgres"
 	case strings.Contains(driver, "kingbase"):
@@ -66,8 +98,12 @@ func resolveMigrationDBType(config connection.ConnectionConfig) string {
 		return "sphinx"
 	case strings.Contains(driver, "diros"), strings.Contains(driver, "doris"):
 		return "diros"
+	case strings.Contains(driver, "starrocks"):
+		return "starrocks"
 	case strings.Contains(driver, "maria"):
 		return "mariadb"
+	case strings.Contains(driver, "oceanbase"):
+		return "oceanbase"
 	case strings.Contains(driver, "mysql"):
 		return "mysql"
 	case strings.Contains(driver, "dameng"), strings.Contains(driver, "dm"):
@@ -79,7 +115,16 @@ func resolveMigrationDBType(config connection.ConnectionConfig) string {
 
 func isMySQLCoreType(dbType string) bool {
 	switch normalizeMigrationDBType(dbType) {
-	case "mysql", "mariadb", "diros":
+	case "mysql", "mariadb", "oceanbase", "diros", "starrocks":
+		return true
+	default:
+		return false
+	}
+}
+
+func isMySQLRowStoreType(dbType string) bool {
+	switch normalizeMigrationDBType(dbType) {
+	case "mysql", "mariadb", "oceanbase":
 		return true
 	default:
 		return false

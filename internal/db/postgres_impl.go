@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"net"
 	"net/url"
@@ -15,14 +16,26 @@ import (
 	"GoNavi-Wails/internal/ssh"
 	"GoNavi-Wails/internal/utils"
 
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 )
 
 type PostgresDB struct {
-	conn        *sql.DB
-	pingTimeout time.Duration
-	forwarder   *ssh.LocalForwarder // Store SSH tunnel forwarder
+	conn               *sql.DB
+	pingTimeout        time.Duration
+	forwarder          *ssh.LocalForwarder // Store SSH tunnel forwarder
+	metadataQueryState *pgMetadataQueryState
 }
+
+var _ BatchApplierContext = (*PostgresDB)(nil)
+
+var openPostgresDB = sql.Open
+
+type postgresSessionExecer struct {
+	*sqlConnStatementExecer
+}
+
+var _ QueryMessageExecer = (*PostgresDB)(nil)
+var _ StatementQueryMessageExecer = (*postgresSessionExecer)(nil)
 
 func resolvePostgresConnectDatabases(config connection.ConnectionConfig) []string {
 	explicit := strings.TrimSpace(config.Database)
@@ -63,16 +76,26 @@ func (p *PostgresDB) getDSN(config connection.ConnectionConfig) string {
 	u.User = url.UserPassword(config.User, config.Password)
 	q := url.Values{}
 	q.Set("sslmode", resolvePostgresSSLMode(config))
+	applyPostgresSSLPathParams(q, config)
 	q.Set("connect_timeout", strconv.Itoa(getConnectTimeoutSeconds(config)))
+	mergeConnectionParamsFromConfigWithAllowlist(q, config, postgresConnectionParamNames, "postgres", "postgresql", "opengauss")
 	u.RawQuery = q.Encode()
 
 	return u.String()
 }
 
-func (p *PostgresDB) Connect(config connection.ConnectionConfig) error {
+func (p *PostgresDB) Connect(config connection.ConnectionConfig) (err error) {
+	_ = p.Close()
+	defer func() {
+		if err != nil {
+			_ = p.Close()
+		}
+	}()
+	p.metadataQueryState = &pgMetadataQueryState{}
+
 	if supported, reason := DriverRuntimeSupportStatus("postgres"); !supported {
 		if strings.TrimSpace(reason) == "" {
-			reason = "PostgreSQL 纯 Go 驱动未启用，请先在驱动管理中安装启用"
+			reason = localizedDriverRuntimeText("driver_manager.backend.status.optional_disabled", map[string]any{"name": "PostgreSQL"})
 		}
 		return fmt.Errorf("%s", reason)
 	}
@@ -80,26 +103,11 @@ func (p *PostgresDB) Connect(config connection.ConnectionConfig) error {
 	runConfig := config
 	p.pingTimeout = getConnectTimeout(config)
 
-	cleanupOnFailure := true
-	defer func() {
-		if !cleanupOnFailure {
-			return
-		}
-		if p.conn != nil {
-			_ = p.conn.Close()
-			p.conn = nil
-		}
-		if p.forwarder != nil {
-			_ = p.forwarder.Close()
-			p.forwarder = nil
-		}
-	}()
-
 	if config.UseSSH {
 		// Create SSH tunnel with local port forwarding
 		logger.Infof("PostgreSQL 使用 SSH 连接：地址=%s:%d 用户=%s", config.Host, config.Port, config.User)
 
-		forwarder, err := ssh.GetOrCreateLocalForwarder(config.SSH, config.Host, config.Port)
+		forwarder, err := ssh.AcquireLocalForwarder(config.SSH, config.Host, config.Port)
 		if err != nil {
 			return fmt.Errorf("创建 SSH 隧道失败：%w", err)
 		}
@@ -132,6 +140,8 @@ func (p *PostgresDB) Connect(config connection.ConnectionConfig) error {
 	}
 
 	var failures []string
+	// 保留最后一次底层错误，让汇总错误仍可被 errors.Unwrap 展开。
+	var lastErr error
 	for sslIndex, sslConfig := range sslAttempts {
 		sslLabel := "SSL"
 		if sslIndex > 0 {
@@ -144,15 +154,18 @@ func (p *PostgresDB) Connect(config connection.ConnectionConfig) error {
 			attemptConfig.Database = dbName
 			dsn := p.getDSN(attemptConfig)
 
-			dbConn, err := sql.Open("postgres", dsn)
+			dbConn, err := openPostgresDB("postgres", dsn)
 			if err != nil {
+				lastErr = err
 				failures = append(failures, fmt.Sprintf("%s 数据库=%s 打开连接失败: %v", sslLabel, dbName, err))
 				continue
 			}
+			configureSQLConnectionPool(dbConn, "postgres", attemptConfig)
 			p.conn = dbConn
 
 			// Force verification
 			if err := p.Ping(); err != nil {
+				lastErr = err
 				failures = append(failures, fmt.Sprintf("%s 数据库=%s 验证失败: %v", sslLabel, dbName, err))
 				_ = dbConn.Close()
 				p.conn = nil
@@ -166,10 +179,17 @@ func (p *PostgresDB) Connect(config connection.ConnectionConfig) error {
 				logger.Infof("PostgreSQL 自动选择连接数据库：%s", dbName)
 			}
 
-			// 设置 search_path，使所有用户 schema 下的表可以不带 schema 前缀访问
-			p.ensureSearchPath(dsn)
+			// search_path 必须在连接建立时写入 DSN，避免连接池中的连接配置不一致。
+			if err := p.ensureSearchPath(config, dsn); err != nil {
+				lastErr = err
+				failures = append(failures, fmt.Sprintf("%s 数据库=%s 配置 search_path 失败: %v", sslLabel, dbName, err))
+				if p.conn != nil {
+					_ = p.conn.Close()
+					p.conn = nil
+				}
+				continue
+			}
 
-			cleanupOnFailure = false
 			return nil
 		}
 	}
@@ -177,13 +197,14 @@ func (p *PostgresDB) Connect(config connection.ConnectionConfig) error {
 	if len(failures) == 0 {
 		return fmt.Errorf("连接建立后验证失败：未找到可用的连接数据库")
 	}
-	return fmt.Errorf("连接建立后验证失败：%s", strings.Join(failures, "；"))
+	return newConnectAttemptError("连接建立后验证失败", failures, lastErr)
 }
 
 func (p *PostgresDB) Close() error {
+	p.metadataQueryState = nil
 	// Close SSH forwarder first if exists
 	if p.forwarder != nil {
-		if err := p.forwarder.Close(); err != nil {
+		if err := p.forwarder.Release(); err != nil {
 			logger.Warnf("关闭 PostgreSQL SSH 端口转发失败：%v", err)
 		}
 		p.forwarder = nil
@@ -220,7 +241,21 @@ func (p *PostgresDB) QueryContext(ctx context.Context, query string) ([]map[stri
 	}
 	defer rows.Close()
 
-	return scanRows(rows)
+	return scanRowsContext(ctx, rows)
+}
+
+func (p *PostgresDB) QueryContextWithMessages(ctx context.Context, query string) ([]map[string]interface{}, []string, []string, error) {
+	if p.conn == nil {
+		return nil, nil, nil, fmt.Errorf("连接未打开")
+	}
+
+	conn, err := p.conn.Conn(ctx)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer conn.Close()
+
+	return queryPostgresConnWithMessages(ctx, conn, query)
 }
 
 func (p *PostgresDB) Query(query string) ([]map[string]interface{}, []string, error) {
@@ -228,12 +263,16 @@ func (p *PostgresDB) Query(query string) ([]map[string]interface{}, []string, er
 		return nil, nil, fmt.Errorf("连接未打开")
 	}
 
-	rows, err := p.conn.Query(query)
+	rows, err := p.conn.QueryContext(metadataContextFor(p), query)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer rows.Close()
 	return scanRows(rows)
+}
+
+func (p *PostgresDB) QueryWithMessages(query string) ([]map[string]interface{}, []string, []string, error) {
+	return p.QueryContextWithMessages(metadataContextFor(p), query)
 }
 
 func (p *PostgresDB) ExecBatchContext(ctx context.Context, query string) (int64, error) {
@@ -245,6 +284,17 @@ func (p *PostgresDB) ExecBatchContext(ctx context.Context, query string) (int64,
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+func (p *PostgresDB) OpenSessionExecer(ctx context.Context) (StatementExecer, error) {
+	if p.conn == nil {
+		return nil, fmt.Errorf("连接未打开")
+	}
+	conn, err := p.conn.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &postgresSessionExecer{sqlConnStatementExecer: &sqlConnStatementExecer{conn: conn}}, nil
 }
 
 func (p *PostgresDB) ExecContext(ctx context.Context, query string) (int64, error) {
@@ -269,6 +319,41 @@ func (p *PostgresDB) Exec(query string) (int64, error) {
 	return res.RowsAffected()
 }
 
+func (e *postgresSessionExecer) QueryWithMessages(query string) ([]map[string]interface{}, []string, []string, error) {
+	return e.QueryContextWithMessages(context.Background(), query)
+}
+
+func (e *postgresSessionExecer) QueryContextWithMessages(ctx context.Context, query string) ([]map[string]interface{}, []string, []string, error) {
+	if e == nil || e.conn == nil {
+		return nil, nil, nil, fmt.Errorf("连接未打开")
+	}
+	return queryPostgresConnWithMessages(ctx, e.conn, query)
+}
+
+func queryPostgresConnWithMessages(ctx context.Context, conn *sql.Conn, query string) ([]map[string]interface{}, []string, []string, error) {
+	return querySQLConnWithTextNotices(ctx, conn, query, setPostgresNoticeHandler)
+}
+
+// lib/pq's notice setter accepts only its private *pq.conn and panics for
+// other PostgreSQL-compatible drivers. Message capture is optional, so a
+// driver such as GaussDB's *stdlib.Conn must still be allowed to execute the
+// query without a notice handler.
+func setPostgresNoticeHandler(driverConn driver.Conn, addNotice func(string)) {
+	defer func() {
+		_ = recover()
+	}()
+
+	if addNotice == nil {
+		pq.SetNoticeHandler(driverConn, nil)
+		return
+	}
+	pq.SetNoticeHandler(driverConn, func(notice *pq.Error) {
+		if notice != nil {
+			addNotice(notice.Message)
+		}
+	})
+}
+
 func (p *PostgresDB) GetDatabases() ([]string, error) {
 	data, _, err := p.Query("SELECT datname FROM pg_database WHERE datistemplate = false")
 	if err != nil {
@@ -284,239 +369,124 @@ func (p *PostgresDB) GetDatabases() ([]string, error) {
 }
 
 func (p *PostgresDB) GetTables(dbName string) ([]string, error) {
-	query := "SELECT schemaname, tablename FROM pg_catalog.pg_tables WHERE schemaname != 'information_schema' AND schemaname NOT LIKE 'pg_%' ORDER BY schemaname, tablename"
+	query := buildPostgresTablesQuery()
 	data, _, err := p.Query(query)
 	if err != nil {
-		return nil, err
+		data, _, err = p.Query(buildPostgresLegacyTablesQuery())
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	var tables []string
+	tables := parsePostgresTableNames(data)
+	return resolveShardingSphereLogicalTables(tables, p.Query), nil
+}
+
+func buildPostgresTablesQuery() string {
+	return `
+SELECT DISTINCT
+	n.nspname AS schemaname,
+	c.relname AS tablename
+FROM pg_catalog.pg_class c
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'p')
+  AND n.nspname != 'information_schema'
+  AND n.nspname NOT LIKE 'pg|_%' ESCAPE '|'
+ORDER BY n.nspname, c.relname`
+}
+
+func buildPostgresLegacyTablesQuery() string {
+	return "SELECT schemaname, tablename FROM pg_catalog.pg_tables WHERE schemaname != 'information_schema' AND schemaname NOT LIKE 'pg|_%' ESCAPE '|' ORDER BY schemaname, tablename"
+}
+
+func parsePostgresTableNames(data []map[string]interface{}) []string {
+	tables := make([]string, 0, len(data))
+	seen := make(map[string]struct{}, len(data))
 	for _, row := range data {
-		schema, okSchema := row["schemaname"]
-		name, okName := row["tablename"]
-		if okSchema && okName {
-			tables = append(tables, fmt.Sprintf("%v.%v", schema, name))
+		schema := getCaseInsensitiveRowString(row, "schemaname", "schema_name", "schema", "nspname")
+		name := getCaseInsensitiveRowString(row, "tablename", "table_name", "relname", "name")
+		if name == "" {
 			continue
 		}
-		if okName {
-			tables = append(tables, fmt.Sprintf("%v", name))
+		table := encodePGLikeQualifiedNamePart(name)
+		if schema != "" {
+			table = fmt.Sprintf("%s.%s", encodePGLikeQualifiedNamePart(schema), table)
 		}
+		// pg_catalog and information_schema return the identifier value itself;
+		// a quote in relname is therefore data, not a transport wrapper. Use the
+		// encoded qualified name as the fallback identity so legal names such as
+		// `"orders"` cannot collapse into the ordinary `orders` table.
+		key := table
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		tables = append(tables, table)
 	}
-	return tables, nil
+	return tables
+}
+
+func encodePGLikeQualifiedNamePart(identifier string) string {
+	if !strings.ContainsAny(identifier, `."`) {
+		return identifier
+	}
+	return `"` + strings.ReplaceAll(identifier, `"`, `""`) + `"`
 }
 
 func (p *PostgresDB) GetCreateStatement(dbName, tableName string) (string, error) {
 	return fmt.Sprintf("-- SHOW CREATE TABLE not fully supported for PostgreSQL in this MVP.\n-- Table: %s", tableName), nil
 }
 
-func (p *PostgresDB) GetColumns(dbName, tableName string) ([]connection.ColumnDefinition, error) {
-	schema := strings.TrimSpace(dbName)
-	if schema == "" {
-		schema = "public"
-	}
-	table := strings.TrimSpace(tableName)
+func (p *PostgresDB) GetTableComment(dbName, tableName string) (string, error) {
+	// TableCommentProvider receives already-separated logical identifier parts.
+	// Do not reinterpret a dot inside tableName as a schema separator.
+	schema, table := normalizePGLikeMetadataParts(dbName, tableName)
 	if table == "" {
-		return nil, fmt.Errorf("表名不能为空")
+		return "", localizedDatabaseRuntimeError("db.backend.error.table_name_required", nil)
 	}
 
-	esc := func(s string) string { return strings.ReplaceAll(s, "'", "''") }
+	data, _, err := p.Query(buildPGLikeTableCommentMetadataQuery(schema, table))
+	if err != nil {
+		return "", err
+	}
+	return parsePGLikeTableComment(data), nil
+}
 
-	query := fmt.Sprintf(`
-SELECT
-	a.attname AS column_name,
-	pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
-	CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END AS is_nullable,
-	pg_get_expr(ad.adbin, ad.adrelid) AS column_default,
-	col_description(a.attrelid, a.attnum) AS comment,
-	CASE WHEN pk.attname IS NOT NULL THEN 'PRI' ELSE '' END AS column_key
-FROM pg_class c
-JOIN pg_namespace n ON n.oid = c.relnamespace
-JOIN pg_attribute a ON a.attrelid = c.oid
-LEFT JOIN pg_attrdef ad ON ad.adrelid = c.oid AND ad.adnum = a.attnum
-LEFT JOIN (
-	SELECT i.indrelid, a3.attname
-	FROM pg_index i
-	JOIN pg_attribute a3 ON a3.attrelid = i.indrelid AND a3.attnum = ANY(i.indkey)
-	WHERE i.indisprimary
-) pk ON pk.indrelid = c.oid AND pk.attname = a.attname
-WHERE c.relkind IN ('r', 'p')
-  AND n.nspname = '%s'
-  AND c.relname = '%s'
-  AND a.attnum > 0
-  AND NOT a.attisdropped
-ORDER BY a.attnum`, esc(schema), esc(table))
+func (p *PostgresDB) GetColumns(dbName, tableName string) ([]connection.ColumnDefinition, error) {
+	schema, table := normalizePGLikeMetadataTable(dbName, tableName)
+	if table == "" {
+		return nil, localizedDatabaseRuntimeError("db.backend.error.table_name_required", nil)
+	}
 
-	data, _, err := p.Query(query)
+	data, err := queryPGLikeColumnsMetadata(p, p.metadataQueryState, schema, table)
 	if err != nil {
 		return nil, err
 	}
 
-	var columns []connection.ColumnDefinition
-	for _, row := range data {
-		col := connection.ColumnDefinition{
-			Name:     fmt.Sprintf("%v", row["column_name"]),
-			Type:     fmt.Sprintf("%v", row["data_type"]),
-			Nullable: fmt.Sprintf("%v", row["is_nullable"]),
-			Key:      fmt.Sprintf("%v", row["column_key"]),
-			Extra:    "",
-			Comment:  "",
-		}
-
-		if v, ok := row["comment"]; ok && v != nil {
-			col.Comment = fmt.Sprintf("%v", v)
-		}
-
-		if v, ok := row["column_default"]; ok && v != nil {
-			def := fmt.Sprintf("%v", v)
-			col.Default = &def
-			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(def)), "nextval(") {
-				col.Extra = "auto_increment"
-			}
-		}
-
-		columns = append(columns, col)
-	}
-	return columns, nil
+	return buildPGLikeColumnDefinitions(data), nil
 }
 
 func (p *PostgresDB) GetIndexes(dbName, tableName string) ([]connection.IndexDefinition, error) {
-	schema := strings.TrimSpace(dbName)
-	if schema == "" {
-		schema = "public"
-	}
-	table := strings.TrimSpace(tableName)
+	schema, table := normalizePGLikeMetadataTable(dbName, tableName)
 	if table == "" {
-		return nil, fmt.Errorf("表名不能为空")
+		return nil, localizedDatabaseRuntimeError("db.backend.error.table_name_required", nil)
 	}
 
-	esc := func(s string) string { return strings.ReplaceAll(s, "'", "''") }
-
-	query := fmt.Sprintf(`
-SELECT
-	i.relname AS index_name,
-	a.attname AS column_name,
-	ix.indisunique AS is_unique,
-	x.ordinality AS seq_in_index,
-	am.amname AS index_type
-FROM pg_class t
-JOIN pg_namespace n ON n.oid = t.relnamespace
-JOIN pg_index ix ON t.oid = ix.indrelid
-JOIN pg_class i ON i.oid = ix.indexrelid
-JOIN pg_am am ON i.relam = am.oid
-JOIN unnest(ix.indkey) WITH ORDINALITY AS x(attnum, ordinality) ON TRUE
-JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = x.attnum
-WHERE t.relkind IN ('r', 'p')
-  AND t.relname = '%s'
-  AND n.nspname = '%s'
-ORDER BY i.relname, x.ordinality`, esc(table), esc(schema))
-
-	data, _, err := p.Query(query)
+	data, err := queryPGLikeIndexesMetadata(p, p.metadataQueryState, schema, table)
 	if err != nil {
 		return nil, err
 	}
 
-	parseBool := func(v interface{}) bool {
-		switch val := v.(type) {
-		case bool:
-			return val
-		case string:
-			s := strings.ToLower(strings.TrimSpace(val))
-			return s == "t" || s == "true" || s == "1" || s == "y" || s == "yes"
-		default:
-			s := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", v)))
-			return s == "t" || s == "true" || s == "1" || s == "y" || s == "yes"
-		}
-	}
-
-	parseInt := func(v interface{}) int {
-		switch val := v.(type) {
-		case int:
-			return val
-		case int64:
-			return int(val)
-		case float64:
-			return int(val)
-		case string:
-			// best effort
-			var n int
-			_, _ = fmt.Sscanf(strings.TrimSpace(val), "%d", &n)
-			return n
-		default:
-			var n int
-			_, _ = fmt.Sscanf(strings.TrimSpace(fmt.Sprintf("%v", v)), "%d", &n)
-			return n
-		}
-	}
-
-	var indexes []connection.IndexDefinition
-	for _, row := range data {
-		isUnique := false
-		if v, ok := row["is_unique"]; ok && v != nil {
-			isUnique = parseBool(v)
-		}
-
-		nonUnique := 1
-		if isUnique {
-			nonUnique = 0
-		}
-
-		seq := 0
-		if v, ok := row["seq_in_index"]; ok && v != nil {
-			seq = parseInt(v)
-		}
-
-		indexType := ""
-		if v, ok := row["index_type"]; ok && v != nil {
-			indexType = strings.ToUpper(fmt.Sprintf("%v", v))
-		}
-		if indexType == "" {
-			indexType = "BTREE"
-		}
-
-		idx := connection.IndexDefinition{
-			Name:       fmt.Sprintf("%v", row["index_name"]),
-			ColumnName: fmt.Sprintf("%v", row["column_name"]),
-			NonUnique:  nonUnique,
-			SeqInIndex: seq,
-			IndexType:  indexType,
-		}
-		indexes = append(indexes, idx)
-	}
-	return indexes, nil
+	return buildPGLikeIndexDefinitions(data), nil
 }
 
 func (p *PostgresDB) GetForeignKeys(dbName, tableName string) ([]connection.ForeignKeyDefinition, error) {
-	schema := strings.TrimSpace(dbName)
-	if schema == "" {
-		schema = "public"
-	}
-	table := strings.TrimSpace(tableName)
+	schema, table := normalizePGLikeMetadataTable(dbName, tableName)
 	if table == "" {
-		return nil, fmt.Errorf("表名不能为空")
+		return nil, localizedDatabaseRuntimeError("db.backend.error.table_name_required", nil)
 	}
 
-	esc := func(s string) string { return strings.ReplaceAll(s, "'", "''") }
-
-	query := fmt.Sprintf(`
-SELECT
-	tc.constraint_name AS constraint_name,
-	kcu.column_name AS column_name,
-	ccu.table_schema AS foreign_table_schema,
-	ccu.table_name AS foreign_table_name,
-	ccu.column_name AS foreign_column_name
-FROM information_schema.table_constraints AS tc
-JOIN information_schema.key_column_usage AS kcu
-  ON tc.constraint_name = kcu.constraint_name
-  AND tc.table_schema = kcu.table_schema
-JOIN information_schema.constraint_column_usage AS ccu
-  ON ccu.constraint_name = tc.constraint_name
-  AND ccu.table_schema = tc.table_schema
-WHERE tc.constraint_type = 'FOREIGN KEY'
-  AND tc.table_name = '%s'
-  AND tc.table_schema = '%s'
-ORDER BY tc.constraint_name, kcu.ordinal_position`, esc(table), esc(schema))
-
-	data, _, err := p.Query(query)
+	data, _, err := p.Query(buildPGLikeForeignKeysMetadataQuery(schema, table))
 	if err != nil {
 		return nil, err
 	}
@@ -546,25 +516,12 @@ ORDER BY tc.constraint_name, kcu.ordinal_position`, esc(table), esc(schema))
 }
 
 func (p *PostgresDB) GetTriggers(dbName, tableName string) ([]connection.TriggerDefinition, error) {
-	schema := strings.TrimSpace(dbName)
-	if schema == "" {
-		schema = "public"
-	}
-	table := strings.TrimSpace(tableName)
+	schema, table := normalizePGLikeMetadataTable(dbName, tableName)
 	if table == "" {
-		return nil, fmt.Errorf("表名不能为空")
+		return nil, localizedDatabaseRuntimeError("db.backend.error.table_name_required", nil)
 	}
 
-	esc := func(s string) string { return strings.ReplaceAll(s, "'", "''") }
-
-	query := fmt.Sprintf(`
-SELECT trigger_name, action_timing, event_manipulation, action_statement
-FROM information_schema.triggers
-WHERE event_object_table = '%s'
-  AND event_object_schema = '%s'
-ORDER BY trigger_name, event_manipulation`, esc(table), esc(schema))
-
-	data, _, err := p.Query(query)
+	data, err := queryPGLikeTriggersMetadata(p, schema, table)
 	if err != nil {
 		return nil, err
 	}
@@ -572,10 +529,11 @@ ORDER BY trigger_name, event_manipulation`, esc(table), esc(schema))
 	var triggers []connection.TriggerDefinition
 	for _, row := range data {
 		trig := connection.TriggerDefinition{
-			Name:      fmt.Sprintf("%v", row["trigger_name"]),
-			Timing:    fmt.Sprintf("%v", row["action_timing"]),
-			Event:     fmt.Sprintf("%v", row["event_manipulation"]),
-			Statement: fmt.Sprintf("%v", row["action_statement"]),
+			Name:        fmt.Sprintf("%v", row["trigger_name"]),
+			Timing:      fmt.Sprintf("%v", row["action_timing"]),
+			Event:       fmt.Sprintf("%v", row["event_manipulation"]),
+			Statement:   fmt.Sprintf("%v", row["action_statement"]),
+			Orientation: getPGLikeTriggerOrientation(row),
 		}
 		triggers = append(triggers, trig)
 	}
@@ -584,11 +542,19 @@ ORDER BY trigger_name, event_manipulation`, esc(table), esc(schema))
 
 func (p *PostgresDB) GetAllColumns(dbName string) ([]connection.ColumnDefinitionWithTable, error) {
 	query := `
-SELECT table_schema, table_name, column_name, data_type
-FROM information_schema.columns
-WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
-  AND table_schema NOT LIKE 'pg_%'
-ORDER BY table_schema, table_name, ordinal_position`
+SELECT
+	c.table_schema,
+	c.table_name,
+	c.column_name,
+	c.data_type,
+	col_description(cls.oid, a.attnum) AS comment
+FROM information_schema.columns c
+LEFT JOIN pg_namespace n ON n.nspname = c.table_schema
+LEFT JOIN pg_class cls ON cls.relnamespace = n.oid AND cls.relname = c.table_name
+LEFT JOIN pg_attribute a ON a.attrelid = cls.oid AND a.attname = c.column_name
+WHERE c.table_schema NOT IN ('pg_catalog', 'information_schema')
+  AND c.table_schema NOT LIKE 'pg|_%' ESCAPE '|'
+ORDER BY c.table_schema, c.table_name, c.ordinal_position`
 
 	data, _, err := p.Query(query)
 	if err != nil {
@@ -608,90 +574,95 @@ ORDER BY table_schema, table_name, ordinal_position`
 			TableName: tableName,
 			Name:      fmt.Sprintf("%v", row["column_name"]),
 			Type:      fmt.Sprintf("%v", row["data_type"]),
+			Comment:   fmt.Sprintf("%v", row["comment"]),
 		}
 		cols = append(cols, col)
 	}
 	return cols, nil
 }
 
+func postgresDSNHasExplicitSearchPath(dsn string) bool {
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return false
+	}
+
+	return strings.TrimSpace(u.Query().Get("search_path")) != ""
+}
+
+func postgresDSNWithSearchPath(baseDSN string, searchPath string) (string, error) {
+	u, err := url.Parse(baseDSN)
+	if err != nil {
+		return "", fmt.Errorf("解析连接 DSN 失败: %w", err)
+	}
+	q := u.Query()
+	q.Set("search_path", searchPath)
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
 // ensureSearchPath 查询当前数据库中所有用户 schema，通过重建连接池将 search_path 写入 DSN。
-// 仅使用 SET search_path 只对连接池中的单个连接生效，后续查询可能拿到未设置的连接。
 // 将 search_path 写入 DSN (lib/pq 支持任意 PostgreSQL runtime parameter)，
 // 使连接池中每个连接建立时自动携带 search_path，与金仓行为一致。
-func (p *PostgresDB) ensureSearchPath(baseDSN string) {
+func (p *PostgresDB) ensureSearchPath(config connection.ConnectionConfig, baseDSN string) error {
 	if p.conn == nil {
-		return
+		return fmt.Errorf("连接未打开")
+	}
+	if postgresDSNHasExplicitSearchPath(baseDSN) {
+		return nil
 	}
 
-	rawSchemas := p.queryUserSchemas()
+	rawSchemas, err := p.queryUserSchemas()
+	if err != nil {
+		return fmt.Errorf("查询用户 schema 失败：%w", err)
+	}
 	if len(rawSchemas) == 0 {
-		return
+		return nil
 	}
 
-	// 构建 search_path SQL 片段（带双引号转义），用于 SET 兜底
-	searchPathSQL, normalizedSchemas := buildKingbaseSearchPathCommon(rawSchemas)
+	searchPathSQL, _ := buildKingbaseSearchPathCommon(rawSchemas)
 	if strings.TrimSpace(searchPathSQL) == "" {
-		return
+		return nil
 	}
 
-	// 策略 1：将 search_path 写入 DSN，重建连接池
-	// lib/pq 支持在 URL 查参数中设置任意 PostgreSQL runtime parameter，
-	// 如 ?search_path=ce,public，每个新连接建立时会自动 SET search_path。
-	searchPathDSNVal := strings.Join(normalizedSchemas, ",")
-	u, parseErr := url.Parse(baseDSN)
-	if parseErr == nil {
-		q := u.Query()
-		q.Set("search_path", searchPathDSNVal)
-		u.RawQuery = q.Encode()
-		newDSN := u.String()
-
-		newDB, err := sql.Open("postgres", newDSN)
-		if err == nil {
-			newDB.SetConnMaxLifetime(5 * time.Minute)
-			oldConn := p.conn
-			p.conn = newDB
-			if err := p.Ping(); err == nil {
-				_ = oldConn.Close()
-				logger.Infof("PostgreSQL 已通过 DSN 配置 search_path：%s", searchPathDSNVal)
-				return
-			}
-			// DSN 方式失败，回滚
-			_ = newDB.Close()
-			p.conn = oldConn
-			logger.Warnf("PostgreSQL DSN search_path 验证失败，回退至 SET 方式")
-		}
+	newDSN, err := postgresDSNWithSearchPath(baseDSN, searchPathSQL)
+	if err != nil {
+		return err
 	}
 
-	// 策略 2 兜底：通过 SET search_path 设置（仅影响单个连接，但聊胜于无）
-	timeout := p.pingTimeout
-	if timeout <= 0 {
-		timeout = 5 * time.Second
+	newDB, err := openPostgresDB("postgres", newDSN)
+	if err != nil {
+		return fmt.Errorf("打开带 search_path 的连接失败: %w", err)
 	}
-	ctx, cancel := utils.ContextWithTimeout(timeout)
-	defer cancel()
+	configureSQLConnectionPool(newDB, "postgres", config)
+	applySQLSearchPathPoolLifetimeCap(newDB, config)
+	oldConn := p.conn
+	p.conn = newDB
+	if err := p.Ping(); err != nil {
+		_ = newDB.Close()
+		p.conn = oldConn
+		return fmt.Errorf("验证带 search_path 的连接失败: %w", err)
+	}
 
-	if _, err := p.conn.ExecContext(ctx, fmt.Sprintf("SET search_path TO %s", searchPathSQL)); err != nil {
-		logger.Warnf("PostgreSQL 设置 search_path 失败：%v", err)
-		return
-	}
-	logger.Infof("PostgreSQL 已通过 SET 设置 search_path：%s", searchPathSQL)
+	_ = oldConn.Close()
+	logger.Infof("PostgreSQL 已通过 DSN 配置 search_path：%s", searchPathSQL)
+	return nil
 }
 
 // queryUserSchemas 查询当前数据库中所有用户 schema。
-func (p *PostgresDB) queryUserSchemas() []string {
+func (p *PostgresDB) queryUserSchemas() ([]string, error) {
 	if p.conn == nil {
-		return nil
+		return nil, nil
 	}
 
 	query := `SELECT nspname FROM pg_namespace
 		WHERE nspname NOT IN ('pg_catalog', 'information_schema')
-		  AND nspname NOT LIKE 'pg_%'
+		  AND nspname NOT LIKE 'pg|_%' ESCAPE '|'
 		ORDER BY nspname`
 
-	rows, err := p.conn.Query(query)
+	rows, err := p.conn.QueryContext(metadataContextFor(p), query)
 	if err != nil {
-		logger.Warnf("PostgreSQL 查询用户 schema 失败：%v", err)
-		return nil
+		return nil, fmt.Errorf("查询用户 schema：%w", err)
 	}
 	defer rows.Close()
 
@@ -699,26 +670,34 @@ func (p *PostgresDB) queryUserSchemas() []string {
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {
-			continue
+			return nil, fmt.Errorf("扫描用户 schema：%w", err)
 		}
 		name = strings.TrimSpace(name)
 		if name != "" {
 			schemas = append(schemas, name)
 		}
 	}
-	return schemas
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("遍历用户 schema：%w", err)
+	}
+	return schemas, nil
 }
 
 func (p *PostgresDB) ApplyChanges(tableName string, changes connection.ChangeSet) error {
+	return p.ApplyChangesContext(context.Background(), tableName, changes)
+}
+
+func (p *PostgresDB) ApplyChangesContext(ctx context.Context, tableName string, changes connection.ChangeSet) (err error) {
 	if p.conn == nil {
 		return fmt.Errorf("连接未打开")
 	}
 
-	tx, err := p.conn.Begin()
+	tx, err := p.conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	transactionCommitted := false
+	defer func() { rollbackUnfinishedWriteTransaction(tx, transactionCommitted, &err) }()
 
 	quoteIdent := func(name string) string {
 		n := strings.TrimSpace(name)
@@ -758,8 +737,12 @@ func (p *PostgresDB) ApplyChanges(tableName string, changes connection.ChangeSet
 			continue
 		}
 		query := fmt.Sprintf("DELETE FROM %s WHERE %s", qualifiedTable, strings.Join(wheres, " AND "))
-		if _, err := tx.Exec(query, args...); err != nil {
+		res, err := tx.ExecContext(ctx, query, args...)
+		if err != nil {
 			return fmt.Errorf("删除失败：%v", err)
+		}
+		if err := requireSingleRowAffected(res, rowMutationActionDelete); err != nil {
+			return err
 		}
 	}
 
@@ -791,34 +774,35 @@ func (p *PostgresDB) ApplyChanges(tableName string, changes connection.ChangeSet
 		}
 
 		query := fmt.Sprintf("UPDATE %s SET %s WHERE %s", qualifiedTable, strings.Join(sets, ", "), strings.Join(wheres, " AND "))
-		if _, err := tx.Exec(query, args...); err != nil {
+		res, err := tx.ExecContext(ctx, query, args...)
+		if err != nil {
 			return fmt.Errorf("更新失败：%v", err)
 		}
-	}
-
-	// 3. Inserts
-	for _, row := range changes.Inserts {
-		var cols []string
-		var placeholders []string
-		var args []interface{}
-		idx := 0
-
-		for k, v := range row {
-			idx++
-			cols = append(cols, quoteIdent(k))
-			placeholders = append(placeholders, fmt.Sprintf("$%d", idx))
-			args = append(args, v)
-		}
-
-		if len(cols) == 0 {
-			continue
-		}
-
-		query := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", qualifiedTable, strings.Join(cols, ", "), strings.Join(placeholders, ", "))
-		if _, err := tx.Exec(query, args...); err != nil {
-			return fmt.Errorf("插入失败：%v", err)
+		if err := requireSingleRowAffected(res, rowMutationActionUpdate); err != nil {
+			return err
 		}
 	}
 
-	return tx.Commit()
+	if err := execParameterizedInsertBatches(parameterizedInsertConfig{
+		Table:       qualifiedTable,
+		Rows:        changes.Inserts,
+		QuoteColumn: quoteIdent,
+		Placeholder: func(idx int) string {
+			return fmt.Sprintf("$%d", idx)
+		},
+		Exec: func(query string, args ...interface{}) (sql.Result, error) {
+			return tx.ExecContext(ctx, query, args...)
+		},
+		EmptyInsertSQL: func(table string) string {
+			return fmt.Sprintf("INSERT INTO %s DEFAULT VALUES", table)
+		},
+	}); err != nil {
+		return err
+	}
+
+	if err := commitWriteTransaction(tx); err != nil {
+		return err
+	}
+	transactionCommitted = true
+	return nil
 }

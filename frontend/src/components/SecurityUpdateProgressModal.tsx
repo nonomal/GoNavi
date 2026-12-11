@@ -1,4 +1,5 @@
-import { Modal, Spin } from 'antd';
+import Modal from './common/ResizableDraggableModal';
+import { Spin } from 'antd';
 import { SafetyCertificateOutlined } from '@ant-design/icons';
 
 import type { OverlayWorkbenchTheme } from '../utils/overlayWorkbenchTheme';
@@ -6,9 +7,12 @@ import {
   SECURITY_UPDATE_MODAL_CLASS,
   getSecurityUpdateShellSurfaceStyle,
 } from '../utils/securityUpdateVisuals';
+import { useI18n } from '../i18n/provider';
+import { APP_NESTED_MODAL_Z_INDEX } from '../utils/overlayZIndex';
 
 interface SecurityUpdateProgressModalProps {
   open: boolean;
+  zIndex?: number;
   stageText: string;
   detailText?: string;
   overlayTheme: OverlayWorkbenchTheme;
@@ -17,15 +21,19 @@ interface SecurityUpdateProgressModalProps {
 
 const SecurityUpdateProgressModal = ({
   open,
+  zIndex = APP_NESTED_MODAL_Z_INDEX,
   stageText,
   detailText,
   overlayTheme,
   surfaceOpacity = 1,
 }: SecurityUpdateProgressModalProps) => {
+  const { t } = useI18n();
+
   return (
     <Modal
       rootClassName={SECURITY_UPDATE_MODAL_CLASS}
       open={open}
+      zIndex={zIndex}
       closable={false}
       maskClosable={false}
       keyboard={false}
@@ -57,7 +65,7 @@ const SecurityUpdateProgressModal = ({
           {stageText}
         </div>
         <div style={{ fontSize: 13, color: overlayTheme.mutedText, lineHeight: 1.7 }}>
-          {detailText ?? '更新过程中会保留当前可用配置，请稍候。'}
+          {detailText ?? t('security_update.progress.default_detail')}
         </div>
         <Spin size="large" />
       </div>

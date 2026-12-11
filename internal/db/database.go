@@ -1,15 +1,22 @@
 package db
 
 import (
-	"GoNavi-Wails/internal/connection"
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
+
+	"GoNavi-Wails/internal/connection"
 )
 
 // Database 定义了统一的数据源访问接口。
 // 所有数据库驱动（MySQL、PostgreSQL、Oracle 等）均需实现此接口。
 // 方法调用方可通过 NewDatabase 工厂函数获取对应驱动的实例。
+//
+// 取消契约：MCP 元数据请求通过 BindMetadataContext 把请求上下文绑定到隔离的
+// Database 实例，驱动实现必须在底层调用中传递 metadataContextFor 返回的上下文
+// （如 QueryContext / HTTP request context）。若驱动忽略该上下文，取消将退化为
+// 等待查询自然结束，连接与 goroutine 会残留至查询完成。
 type Database interface {
 	// Connect 根据连接配置建立数据库连接。
 	Connect(config connection.ConnectionConfig) error
@@ -39,24 +46,6 @@ type Database interface {
 	GetTriggers(dbName, tableName string) ([]connection.TriggerDefinition, error)
 }
 
-// MultiResultQuerier 是可选接口，支持多结果集的驱动实现此接口。
-// 执行可能包含多条 SQL 语句的查询，返回所有结果集。
-type MultiResultQuerier interface {
-	QueryMulti(query string) ([]connection.ResultSetData, error)
-}
-
-// MultiResultQuerierContext 是带 context 的多结果集查询接口。
-type MultiResultQuerierContext interface {
-	QueryMultiContext(ctx context.Context, query string) ([]connection.ResultSetData, error)
-}
-
-// BatchWriteExecer 是可选接口，支持将多条写语句一次性批量发送执行。
-// 驱动的底层连接需支持多语句协议（如 MySQL multiStatements=true、PostgreSQL 原生多语句）。
-// 实现此接口可大幅减少批量 INSERT/UPDATE/DELETE 的网络往返次数。
-type BatchWriteExecer interface {
-	ExecBatchContext(ctx context.Context, query string) (int64, error)
-}
-
 // BatchApplier 定义了批量变更提交接口。
 // 支持批量编辑的驱动实现此接口，用于一次性提交前端 DataGrid 中的增删改操作。
 type BatchApplier interface {
@@ -64,63 +53,58 @@ type BatchApplier interface {
 	ApplyChanges(tableName string, changes connection.ChangeSet) error
 }
 
-type databaseFactory func() Database
-
-var databaseFactories = map[string]databaseFactory{
-	"mysql": func() Database {
-		return &MySQLDB{}
-	},
-	"postgres": func() Database {
-		return &PostgresDB{}
-	},
-	"oracle": func() Database {
-		return &OracleDB{}
-	},
-	"custom": func() Database {
-		return &CustomDB{}
-	},
+// BatchApplierContext is the optional cancellation-aware form of BatchApplier.
+// Long-running import and synchronization jobs prefer it so cancellation can
+// reach an in-flight driver transaction. BatchApplier remains for backwards
+// compatibility with drivers that cannot yet expose context cancellation.
+type BatchApplierContext interface {
+	BatchApplier
+	ApplyChangesContext(ctx context.Context, tableName string, changes connection.ChangeSet) error
 }
 
-func init() {
-	registerOptionalDatabaseFactories()
+// ChangePreviewer 是可选的变更预览接口。
+// 驱动可实现此接口提供自定义 SQL 预览格式；若未实现，调用方回退到 GenerateChangePreview。
+type ChangePreviewer interface {
+	PreviewChanges(tableName string, changes connection.ChangeSet) (deletes, updates, inserts []string)
 }
 
-func registerDatabaseFactory(factory databaseFactory, dbTypes ...string) {
-	if factory == nil || len(dbTypes) == 0 {
-		return
-	}
-	for _, dbType := range dbTypes {
-		normalized := normalizeDatabaseType(dbType)
-		if normalized == "" {
-			continue
-		}
-		databaseFactories[normalized] = factory
-	}
-}
+type rowMutationAction string
 
-func normalizeDatabaseType(dbType string) string {
-	normalized := strings.ToLower(strings.TrimSpace(dbType))
-	switch normalized {
-	case "doris":
-		return "diros"
-	case "postgresql":
-		return "postgres"
+const (
+	rowMutationActionDelete rowMutationAction = "delete"
+	rowMutationActionUpdate rowMutationAction = "update"
+)
+
+func localizedRowMutationAction(action rowMutationAction) string {
+	switch action {
+	case rowMutationActionDelete:
+		return localizedDriverRuntimeText("db.backend.action.delete", nil)
+	case rowMutationActionUpdate:
+		return localizedDriverRuntimeText("db.backend.action.update", nil)
 	default:
-		return normalized
+		return strings.TrimSpace(string(action))
 	}
 }
 
-// NewDatabase 根据数据库类型创建对应的 Database 实例。
-// dbType 为数据库类型标识（如 "mysql"、"postgres"、"oracle" 等），大小写不敏感。
-// 如果指定类型未注册，返回错误。
-func NewDatabase(dbType string) (Database, error) {
-	normalized := normalizeDatabaseType(dbType)
-	if normalized == "" {
-		normalized = "mysql"
+func requireSingleRowAffected(result sql.Result, action rowMutationAction) error {
+	actionLabel := localizedRowMutationAction(action)
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("%s", localizedDriverRuntimeText("db.backend.error.row_action_not_effective_rows_affected_unknown", map[string]any{
+			"action": actionLabel,
+			"detail": err.Error(),
+		}))
 	}
-	factory, ok := databaseFactories[normalized]
-	if !ok {
-		return nil, fmt.Errorf("不支持的数据库类型：%s", dbType)
+	if affected == 0 {
+		return fmt.Errorf("%s", localizedDriverRuntimeText("db.backend.error.row_action_not_effective_no_rows_matched", map[string]any{
+			"action": actionLabel,
+		}))
 	}
-	return factory(), nil
+	if affected != 1 {
+		return fmt.Errorf("%s", localizedDriverRuntimeText("db.backend.error.row_action_not_effective_multiple_rows", map[string]any{
+			"action": actionLabel,
+			"count":  affected,
+		}))
+	}
+	return nil
 }

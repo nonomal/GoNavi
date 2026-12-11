@@ -1,13 +1,16 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import { t as translate } from '../i18n';
 import { LEGACY_PERSIST_KEY } from './legacyConnectionStorage';
 import {
   bootstrapSecureConfig,
   finalizeSecurityUpdateStatus,
   mergeSecurityUpdateStatusWithLegacySource,
+  prepareSecureConfigForExternalMCP,
   startSecurityUpdateFromBootstrap,
 } from './secureConfigBootstrap';
 import { stripLegacyPersistedConnectionById } from './legacyConnectionStorage';
+import { stripLegacySavedQueries } from './savedQueryPersistence';
 
 const legacyPayload = JSON.stringify({
   state: {
@@ -35,6 +38,8 @@ const legacyPayload = JSON.stringify({
     },
   },
 });
+
+const en = (key: string) => translate(key, undefined, 'en-US');
 
 const createMemoryStorage = () => {
   const data = new Map<string, string>();
@@ -98,6 +103,35 @@ describe('secureConfigBootstrap', () => {
     ]));
   });
 
+  it('uses catalog text for local legacy security update issues when a translator is provided', async () => {
+    const args = createBaseArgs();
+
+    const result = await bootstrapSecureConfig({
+      ...args,
+      t: en,
+      backend: {
+        GetSecurityUpdateStatus: vi.fn().mockResolvedValue({
+          overallStatus: 'not_detected',
+          summary: { total: 0, updated: 0, pending: 0, skipped: 0, failed: 0 },
+          issues: [],
+        }),
+      },
+    });
+
+    expect(result.status.issues).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        scope: 'connection',
+        title: 'Legacy',
+        message: "This connection is still saved in the current app's local configuration. After the security update completes, it will be moved to the new secure storage.",
+      }),
+      expect.objectContaining({
+        scope: 'global_proxy',
+        title: 'Global Proxy',
+        message: "Global proxy settings are still saved in the current app's local configuration. After the security update completes, they will be moved to the new secure storage.",
+      }),
+    ]));
+  });
+
   it('shows intro when legacy sensitive items exist and backend status is pending', async () => {
     const args = createBaseArgs();
 
@@ -116,6 +150,53 @@ describe('secureConfigBootstrap', () => {
     expect(result.shouldShowIntro).toBe(true);
     expect(result.shouldShowBanner).toBe(false);
     expect(args.replaceConnections).toHaveBeenCalledWith(
+      expect.arrayContaining([expect.objectContaining({ id: 'legacy-1' })]),
+    );
+  });
+
+  it('auto-starts legacy security update on bootstrap when requested so MCP sees backend connections', async () => {
+    const args = createBaseArgs();
+    const StartSecurityUpdate = vi.fn().mockResolvedValue({
+      overallStatus: 'completed',
+      summary: { total: 2, updated: 2, pending: 0, skipped: 0, failed: 0 },
+      issues: [],
+    });
+
+    const result = await bootstrapSecureConfig({
+      ...args,
+      autoStartLegacySecurityUpdate: true,
+      backend: {
+        GetSecurityUpdateStatus: vi.fn().mockResolvedValue({
+          overallStatus: 'pending',
+          summary: { total: 0, updated: 0, pending: 0, skipped: 0, failed: 0 },
+          issues: [],
+        }),
+        StartSecurityUpdate,
+        GetSavedConnections: vi.fn().mockResolvedValue([
+          {
+            id: 'legacy-1',
+            name: 'Legacy',
+            config: {
+              id: 'legacy-1',
+              type: 'postgres',
+              host: 'db.local',
+              port: 5432,
+              user: 'postgres',
+            },
+            hasPrimaryPassword: true,
+          },
+        ]),
+      },
+    });
+
+    expect(StartSecurityUpdate).toHaveBeenCalledWith(expect.objectContaining({
+      sourceType: 'current_app_saved_config',
+      rawPayload: legacyPayload,
+    }));
+    expect(result.status.overallStatus).toBe('completed');
+    expect(result.hasLegacySensitiveItems).toBe(false);
+    expect(args.storage.getItem(LEGACY_PERSIST_KEY)).not.toContain('"password":"secret"');
+    expect(args.replaceConnections).toHaveBeenLastCalledWith(
       expect.arrayContaining([expect.objectContaining({ id: 'legacy-1' })]),
     );
   });
@@ -440,6 +521,62 @@ describe('secureConfigBootstrap', () => {
     expect(args.storage.getItem(LEGACY_PERSIST_KEY)).toContain('"password":"secret"');
   });
 
+  it('prepares secure backend connections before external MCP use', async () => {
+    const args = createBaseArgs();
+    const StartSecurityUpdate = vi.fn().mockResolvedValue({
+      overallStatus: 'completed',
+      summary: { total: 2, updated: 2, pending: 0, skipped: 0, failed: 0 },
+      issues: [],
+    });
+
+    const result = await prepareSecureConfigForExternalMCP({
+      ...args,
+      backend: {
+        StartSecurityUpdate,
+        GetSavedConnections: vi.fn().mockResolvedValue([
+          {
+            id: 'legacy-1',
+            name: 'Legacy',
+            config: {
+              id: 'legacy-1',
+              type: 'postgres',
+              host: 'db.local',
+              port: 5432,
+              user: 'postgres',
+            },
+            hasPrimaryPassword: true,
+          },
+        ]),
+      },
+    });
+
+    expect(result.attempted).toBe(true);
+    expect(result.error).toBeNull();
+    expect(result.status?.overallStatus).toBe('completed');
+    expect(StartSecurityUpdate).toHaveBeenCalledWith(expect.objectContaining({
+      rawPayload: legacyPayload,
+    }));
+    expect(args.storage.getItem(LEGACY_PERSIST_KEY)).not.toContain('"password":"secret"');
+  });
+
+  it('skips external MCP preparation when no legacy connection source exists', async () => {
+    const storage = createMemoryStorage();
+    const StartSecurityUpdate = vi.fn();
+    const result = await prepareSecureConfigForExternalMCP({
+      storage,
+      replaceConnections: vi.fn(),
+      replaceGlobalProxy: vi.fn(),
+      backend: {
+        StartSecurityUpdate,
+      },
+    });
+
+    expect(result.attempted).toBe(false);
+    expect(result.status).toBeNull();
+    expect(result.error).toBeNull();
+    expect(StartSecurityUpdate).not.toHaveBeenCalled();
+  });
+
   it('starts security update even when rawPayload is empty but backend supports AI-only update', async () => {
     const storage = createMemoryStorage();
     const replaceConnections = vi.fn();
@@ -534,6 +671,69 @@ describe('secureConfigBootstrap', () => {
     expect(args.replaceConnections).toHaveBeenLastCalledWith(
       expect.arrayContaining([expect.objectContaining({ id: 'secure-1' })]),
     );
+  });
+
+  it('does not restore legacy saved queries when security cleanup runs after saved-query cleanup', async () => {
+    const args = createBaseArgs();
+    args.storage.setItem(LEGACY_PERSIST_KEY, JSON.stringify({
+      state: {
+        connections: [
+          {
+            id: 'legacy-1',
+            name: 'Legacy',
+            config: {
+              id: 'legacy-1',
+              type: 'postgres',
+              host: 'db.local',
+              port: 5432,
+              user: 'postgres',
+              password: 'secret',
+            },
+          },
+        ],
+        globalProxy: {
+          enabled: true,
+          type: 'http',
+          host: '127.0.0.1',
+          port: 8080,
+          user: 'ops',
+          password: 'proxy-secret',
+        },
+        savedQueries: [
+          {
+            id: 'saved-1',
+            name: 'Orders',
+            sql: 'select * from orders',
+            connectionId: 'legacy-1',
+            dbName: 'app',
+            createdAt: 100,
+          },
+        ],
+      },
+    }));
+
+    await startSecurityUpdateFromBootstrap({
+      ...args,
+      backend: {
+        StartSecurityUpdate: vi.fn().mockImplementation(async () => {
+          args.storage.setItem(
+            LEGACY_PERSIST_KEY,
+            stripLegacySavedQueries(args.storage.getItem(LEGACY_PERSIST_KEY)),
+          );
+          return {
+            overallStatus: 'completed',
+            summary: { total: 3, updated: 3, pending: 0, skipped: 0, failed: 0 },
+            issues: [],
+          };
+        }),
+        GetSavedConnections: vi.fn().mockResolvedValue([]),
+      },
+    });
+
+    const cleaned = JSON.parse(args.storage.getItem(LEGACY_PERSIST_KEY) || '{}');
+    expect(cleaned.state.savedQueries).toBeUndefined();
+    expect(cleaned.state.connections).toEqual([]);
+    expect(cleaned.state.globalProxy).toBeUndefined();
   });
 
   it('refreshes backend config and strips source-side secrets when a later round finishes as completed', async () => {

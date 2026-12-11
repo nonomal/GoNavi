@@ -1,0 +1,6 @@
+.gonavi-font-gallery { margin-top: 12px; max-width: 640px; }
+.gonavi-font-gallery-heading { margin: 0 0 4px; font-weight: 600; }
+.gonavi-font-gallery-controls { display: flex; align-items: center; gap: 8px; }
+.gonavi-font-gallery-select { flex: 1 1 auto; min-width: 0; }
+.gonavi-font-gallery-preview { margin: 8px 0 0; }
+.gonavi-font-gallery-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }

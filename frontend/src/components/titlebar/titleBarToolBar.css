@@ -1,0 +1,262 @@
+/*
+ * 标题栏下方功能工具条。
+ *
+ * 参考稿是 2x 渲染：按钮实测约 96x92、图标约 46、文字约 26，换算成
+ * 48x46 / 22px / 13px。所有尺寸乘以 --gn-ui-scale，与标题栏
+ * (resolveTitleBarLayout) 的缩放口径一致。
+ *
+ * 注意：这里刻意不复用 .gonavi-titlebar-primary-action 那套胶囊样式。
+ * 那是「标题栏内」按钮的外观契约，测试逐条断言了它的 border-radius /
+ * height / font-size；工具条是另一套视觉，用独立类名各管各的。
+ */
+
+body[data-ui-version='v2'] .gn-titlebar-toolbar {
+  --gn-titlebar-toolbar-item-width: calc(48px * var(--gn-ui-scale, 1));
+  --gn-titlebar-toolbar-item-height: calc(46px * var(--gn-ui-scale, 1));
+  --gn-titlebar-toolbar-icon-size: calc(22px * var(--gn-ui-scale, 1));
+  /* 字号 = 基础字体设置（--gn-font-size-sm）× 界面缩放（--gn-ui-scale）：
+     两个设置任一变化，工具条所有「图标 + 文字」按钮都跟着变。
+     基准 14px 字体 / 100% 缩放时约 13px，与标题栏「驱动管理」入口一致。 */
+  --gn-titlebar-toolbar-label-size: calc((var(--gn-font-size-sm, 12px) + 1px) * var(--gn-ui-scale, 1));
+  --gn-titlebar-toolbar-gap: calc(4px * var(--gn-ui-scale, 1));
+  --gn-titlebar-toolbar-inline-padding: calc(14px * var(--gn-ui-scale, 1));
+  --gn-titlebar-toolbar-vertical-padding: calc(4px * var(--gn-ui-scale, 1));
+  /* 激活态取主题语义色：底 = 主题选中面（强调色淡化），文字 = 主题强调色。
+     不写死色值，亮暗基础主题 / GoNavi 内置主题 / 自定义 CSS 主题都自动跟随。 */
+  --gn-titlebar-toolbar-active-surface: var(--gn-bg-selected, color-mix(in srgb, var(--gn-accent, #7c6cff) 16%, transparent));
+  --gn-titlebar-toolbar-active-label: var(--gn-accent-text, var(--gn-accent, #4c3fd6));
+
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--gn-titlebar-toolbar-gap);
+  box-sizing: border-box;
+  /* 窄窗口下工具条整体可横向滚动，按钮不再被裁掉。 */
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  /* 上下各留一个内边距，条带总高随按钮内容自适应（min-height 保底，
+     大字号设置下不裁切）。 */
+  height: auto;
+  min-height: calc(
+    var(--gn-titlebar-toolbar-item-height) + 2 * var(--gn-titlebar-toolbar-vertical-padding)
+  );
+  padding: var(--gn-titlebar-toolbar-vertical-padding) var(--gn-titlebar-toolbar-inline-padding);
+  background: var(--gn-bg-titlebar, transparent);
+  border-bottom: 1px solid var(--gn-br-1, rgba(15, 23, 42, 0.06));
+  user-select: none;
+  /* 工具条不参与窗口拖拽，避免点按钮时手势被标题栏抢走。 */
+  -webkit-app-region: no-drag;
+  --wails-draggable: no-drag;
+}
+
+/* portal 插槽只是定位锚点，自身不参与布局，让按钮与兄弟节点同一层排布。 */
+body[data-ui-version='v2'] .gn-titlebar-toolbar > .gn-titlebar-toolbar-slot,
+body[data-ui-version='v2'] .gn-titlebar-toolbar > .gonavi-titlebar-quick-actions-slot {
+  display: contents;
+}
+
+/* 细滚动条样式（WebKit 内核）：高度跟随 UI 缩放。 */
+body[data-ui-version='v2'] .gn-titlebar-toolbar::-webkit-scrollbar {
+  height: calc(4px * var(--gn-ui-scale, 1));
+}
+
+body[data-ui-version='v2'] .gn-titlebar-toolbar::-webkit-scrollbar-thumb {
+  background: var(--gn-br-3, rgba(15, 23, 42, 0.18));
+  border-radius: 999px;
+}
+
+/* 滚动条自动隐藏（与资源树 v2-theme-14 同一模式）：指针不在工具栏上
+   （且无滚动/拖动交互）时滚动条整体透明；悬停工具栏、滚轮或拖动滑块
+   （:active）时恢复显示。滚动槽始终保留，按钮不因显隐跳动。 */
+body[data-ui-version='v2'] .gn-titlebar-toolbar:not(:hover):not(:active) {
+  scrollbar-color: transparent transparent;
+}
+
+body[data-ui-version='v2'] .gn-titlebar-toolbar:not(:hover):not(:active)::-webkit-scrollbar,
+body[data-ui-version='v2'] .gn-titlebar-toolbar:not(:hover):not(:active)::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+body[data-ui-version='v2'] .gn-titlebar-toolbar:not(:hover):not(:active)::-webkit-scrollbar-thumb {
+  background: transparent;
+  background-color: transparent;
+}
+
+/* 动作组容器：内部按钮按 row 排列，与工具条同向。 */
+body[data-ui-version='v2'] .gn-titlebar-toolbar > .gonavi-titlebar-primary-actions,
+body[data-ui-version='v2'] .gn-titlebar-toolbar > .gn-v2-titlebar-quick-actions,
+body[data-ui-version='v2'] .gn-titlebar-toolbar .gn-v2-titlebar-quick-primary {
+  display: contents;
+}
+
+/*
+ * 重排按钮外观。作用域限定在工具条内，所以标题栏里同名类名的旧样式
+ * 与断言不受影响。
+ */
+body[data-ui-version='v2'] .gn-titlebar-toolbar .gonavi-titlebar-primary-action,
+body[data-ui-version='v2'] .gn-titlebar-toolbar .gn-v2-titlebar-quick-action,
+body[data-ui-version='v2'] .gn-titlebar-toolbar .gn-v2-titlebar-quick-more {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: calc(3px * var(--gn-ui-scale, 1));
+  box-sizing: border-box;
+  /*
+   * 宽度按标签自适应，只保底一个图标宽。
+   *
+   * 参考稿里的 48px 是图标块尺寸，不是按钮整体宽度：「管理连接分组」这类
+   * 六字标签实测 78px，写死宽度会让它溢出到相邻按钮上。
+   */
+  width: auto;
+  min-width: var(--gn-titlebar-toolbar-item-width);
+  height: auto;
+  min-height: var(--gn-titlebar-toolbar-item-height);
+  padding: 0 calc(8px * var(--gn-ui-scale, 1));
+  border: none;
+  border-radius: calc(12px * var(--gn-ui-scale, 1));
+  background: transparent;
+  color: var(--gn-fg-1, inherit);
+  font: inherit;
+  font-size: var(--gn-titlebar-toolbar-label-size);
+  font-weight: 500;
+  line-height: 1.15;
+  letter-spacing: 0;
+  box-shadow: none;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+  --wails-draggable: no-drag;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+body[data-ui-version='v2'] .gn-titlebar-toolbar .gonavi-titlebar-primary-action:hover,
+body[data-ui-version='v2'] .gn-titlebar-toolbar .gonavi-titlebar-primary-action:focus-visible,
+body[data-ui-version='v2'] .gn-titlebar-toolbar .gn-v2-titlebar-quick-action:hover,
+body[data-ui-version='v2'] .gn-titlebar-toolbar .gn-v2-titlebar-quick-action:focus-visible {
+  border: none;
+  background: var(--gn-bg-panel-2, rgba(15, 23, 42, 0.05));
+  color: var(--gn-fg-1, inherit);
+  outline: none;
+}
+
+body[data-ui-version='v2'] .gn-titlebar-toolbar .gn-titlebar-toolbar-item-active,
+body[data-ui-version='v2'] .gn-titlebar-toolbar [data-titlebar-toolbar-item-active='true'] {
+  background: var(--gn-titlebar-toolbar-active-surface);
+}
+
+/*
+ * 选中项悬停时仍用激活底。上面的 :hover / :focus-visible 比激活选择器多一个伪类，
+ * 不写这条时近白 hover 底会盖住激活底，指针离开后再靠 0.15s 过渡补回来。
+ */
+body[data-ui-version='v2'] .gn-titlebar-toolbar .gonavi-titlebar-primary-action[data-titlebar-toolbar-item-active='true']:hover,
+body[data-ui-version='v2'] .gn-titlebar-toolbar .gonavi-titlebar-primary-action[data-titlebar-toolbar-item-active='true']:focus-visible,
+body[data-ui-version='v2'] .gn-titlebar-toolbar .gn-v2-titlebar-quick-action[data-titlebar-toolbar-item-active='true']:hover,
+body[data-ui-version='v2'] .gn-titlebar-toolbar .gn-v2-titlebar-quick-action[data-titlebar-toolbar-item-active='true']:focus-visible,
+body[data-ui-version='v2'] .gn-titlebar-toolbar .gn-titlebar-toolbar-item-active:hover,
+body[data-ui-version='v2'] .gn-titlebar-toolbar .gn-titlebar-toolbar-item-active:focus-visible {
+  background: var(--gn-titlebar-toolbar-active-surface);
+}
+
+/* 激活态换的是主题强调色淡化底，文字要跟着变强调色才读得出选中。 */
+body[data-ui-version='v2'] .gn-titlebar-toolbar [data-titlebar-toolbar-item-active='true'] .gn-titlebar-toolbar-item-label {
+  color: var(--gn-titlebar-toolbar-active-label);
+  font-weight: 600;
+}
+
+body[data-ui-version='v2'] .gn-titlebar-toolbar .gonavi-titlebar-primary-action:disabled,
+body[data-ui-version='v2'] .gn-titlebar-toolbar .gn-v2-titlebar-quick-action:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+body[data-ui-version='v2'] .gn-titlebar-toolbar .gn-titlebar-toolbar-item-icon {
+  display: inline-flex;
+  flex: 0 0 var(--gn-titlebar-toolbar-icon-size);
+  align-items: center;
+  justify-content: center;
+  width: var(--gn-titlebar-toolbar-icon-size);
+  height: var(--gn-titlebar-toolbar-icon-size);
+}
+
+body[data-ui-version='v2'] .gn-titlebar-toolbar .gn-titlebar-toolbar-item-icon > svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+/* 文字不换行，「管理连接分组」这类长标签保持单行。 */
+body[data-ui-version='v2'] .gn-titlebar-toolbar .gn-titlebar-toolbar-item-label {
+  white-space: nowrap;
+  letter-spacing: 0;
+}
+
+/* 「SQL 工具」之前的分隔线。 */
+body[data-ui-version='v2'] .gn-titlebar-toolbar .gn-titlebar-toolbar-divider {
+  flex: 0 0 auto;
+  align-self: center;
+  width: 1px;
+  height: calc(22px * var(--gn-ui-scale, 1));
+  margin: 0 calc(10px * var(--gn-ui-scale, 1));
+  background: var(--gn-br-2, rgba(15, 23, 42, 0.12));
+}
+
+
+/*
+ * 「关于」在 macOS 上移到标题栏后，脱离了上面的工具条作用域，需要单独一套
+ * 规则让它与「设置 │ 主题」胶囊同排同高：横向图标+文字，30px 高。
+ */
+body[data-ui-version='v2'] .gn-v2-titlebar .gn-v2-titlebar-about-slot .gn-v2-titlebar-quick-action {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: calc(6px * var(--gn-ui-scale, 1));
+  width: auto;
+  height: var(--gn-titlebar-action-height, 30px);
+  padding: 0 calc(8px * var(--gn-ui-scale, 1));
+  border: none;
+  border-radius: calc(7px * var(--gn-ui-scale, 1));
+  background: transparent;
+  color: var(--gn-fg-1, inherit);
+  font: inherit;
+  /* 与工具条按钮同一口径：基础字体大小 × 界面缩放，两个设置都跟随。 */
+  font-size: calc((var(--gn-font-size-sm, 12px) + 1px) * var(--gn-ui-scale, 1));
+  font-weight: 500;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+  --wails-draggable: no-drag;
+}
+
+body[data-ui-version='v2'] .gn-v2-titlebar .gn-v2-titlebar-about-slot .gn-v2-titlebar-quick-action:hover,
+body[data-ui-version='v2'] .gn-v2-titlebar .gn-v2-titlebar-about-slot .gn-v2-titlebar-quick-action:focus-visible {
+  /* 与相邻的「设置 / 主题」胶囊一致：悬停给同样的浅底反馈。 */
+  background: var(--gn-bg-panel-2, rgba(15, 23, 42, 0.05));
+  color: var(--gn-fg-1, inherit);
+  outline: none;
+}
+
+body[data-ui-version='v2'] .gn-v2-titlebar .gn-v2-titlebar-about-slot .gn-titlebar-toolbar-item-icon {
+  display: inline-flex;
+  flex: 0 0 calc(17px * var(--gn-ui-scale, 1));
+  align-items: center;
+  justify-content: center;
+  width: calc(17px * var(--gn-ui-scale, 1));
+  height: calc(17px * var(--gn-ui-scale, 1));
+}
+
+body[data-ui-version='v2'] .gn-v2-titlebar .gn-v2-titlebar-about-slot .gn-titlebar-toolbar-item-icon > svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+body[data-ui-version='v2'] .gn-v2-titlebar .gn-v2-titlebar-about-slot .gn-titlebar-toolbar-item-label {
+  white-space: nowrap;
+}
+
+/*
+ * 布局密度统一：classic 与 navicat 两种布局下，工具条每个按钮的
+ * 宽度 / 高度 / 图标 / 字号 / 间距完全一致（同一套基础变量），
+ * 切换布局主题不改变工具栏任何尺寸。此前 navicat 有 56px/19px/11px
+ * 的独立密度覆盖，已按需求删除；如需区分密度请改基础变量本身。
+ */

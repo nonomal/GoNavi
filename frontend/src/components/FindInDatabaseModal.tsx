@@ -1,11 +1,18 @@
-import React, { useState, useRef, useCallback, useMemo } from 'react';
-import { Modal, Input, Button, Table, Progress, Space, Tag, message, Tooltip, Select, Empty } from 'antd';
+import Modal from './common/ResizableDraggableModal';
+import React, { useState, useRef, useCallback, useMemo, useEffect } from 'react';
+import { Alert, Input, Button, Table, Progress, Space, Tag, message, Tooltip, Select, Empty } from 'antd';
 import { SearchOutlined, StopOutlined, EyeOutlined, DatabaseOutlined } from '@ant-design/icons';
-import { DBQuery, DBGetTables, DBGetAllColumns } from '../../wailsjs/go/app/App';
-import { quoteIdentPart, escapeLiteral } from '../utils/sql';
+import { CancelQuery, DBQueryApplicationWithCancel, DBGetTables, DBGetAllColumns } from '../../wailsjs/go/app/App';
+import { v4 as uuidv4 } from 'uuid';
+import { quoteIdentPart, quoteQualifiedIdent, escapeLiteral } from '../utils/sql';
 import { useStore } from '../store';
 import { buildOverlayWorkbenchTheme } from '../utils/overlayWorkbenchTheme';
 import { buildRpcConnectionConfig } from '../utils/connectionRpcConfig';
+import { isMacLikePlatform } from '../utils/appearance';
+import { useI18n } from '../i18n/provider';
+import { normalizeTableNamesFromMetadataRows } from '../utils/tableMetadataRows';
+import { getTableMetadataIssueDetail, isTableMetadataIncomplete } from '../utils/tableMetadataResult';
+import { splitQualifiedNameSegments } from '../utils/qualifiedName';
 
 interface FindInDatabaseModalProps {
     open: boolean;
@@ -22,24 +29,34 @@ interface SearchResultItem {
     columns: string[];
 }
 
-/** 判断数据库列类型是否为文本类型（只搜索文本字段） */
+interface TableQueryFailure {
+    tableName: string;
+    detail: string;
+}
+
+interface TableQueryFailureSummary {
+    attemptedCount: number;
+    failures: TableQueryFailure[];
+}
+
+/** Returns whether a database column type is searchable as text. */
 const isTextColumnType = (colType: string): boolean => {
     const t = (colType || '').toLowerCase().trim();
-    // 显式排除非文本类型
+    // Explicitly skip non-text types before falling back to searchable.
     if (/^(int|bigint|smallint|tinyint|mediumint|float|double|decimal|numeric|real|money|smallmoney|bit|boolean|bool)/.test(t)) return false;
     if (/^(date|time|datetime|timestamp|year|interval)/.test(t)) return false;
     if (/^(blob|binary|varbinary|image|bytea|raw|long raw)/.test(t)) return false;
     if (/^(geometry|geography|point|line|polygon|spatial)/.test(t)) return false;
     if (/^(json|jsonb|xml|uuid|uniqueidentifier)/.test(t)) return false;
     if (/^(serial|bigserial|smallserial|autoincrement|identity)/.test(t)) return false;
-    // 文本类型正匹配
+    // Positive text type matches.
     if (/^(varchar|char|nvarchar|nchar|text|ntext|tinytext|mediumtext|longtext|string|clob|nclob|character)/.test(t)) return true;
     if (t === 'sysname' || t === 'sql_variant') return true;
-    // 未知类型默认尝试搜索
+    // Unknown types are attempted by default.
     return true;
 };
 
-/** 根据 dbType 构建限制返回行数的 SELECT SQL */
+/** Builds a SELECT statement with a dialect-specific row limit. */
 const buildLimitedSelectSQL = (dbType: string, baseSql: string, limit: number): string => {
     const normalizedType = (dbType || '').toLowerCase();
     switch (normalizedType) {
@@ -56,25 +73,33 @@ const buildLimitedSelectSQL = (dbType: string, baseSql: string, limit: number): 
 
 const MAX_MATCH_ROWS_PER_TABLE = 100;
 
+const getTableMetadataIdentity = (dbType: string, tableName: string): string => (
+    splitQualifiedNameSegments(String(tableName || ''), dbType).join('.')
+);
+
 const FindInDatabaseModal: React.FC<FindInDatabaseModalProps> = ({ open, onClose, connectionId, dbName }) => {
+    const { t } = useI18n();
     const [keyword, setKeyword] = useState('');
     const [matchMode, setMatchMode] = useState<'contains' | 'exact'>('contains');
     const [searching, setSearching] = useState(false);
     const [results, setResults] = useState<SearchResultItem[]>([]);
+    const [queryFailureSummary, setQueryFailureSummary] = useState<TableQueryFailureSummary | null>(null);
     const [progress, setProgress] = useState({ current: 0, total: 0, tableName: '' });
     const [expandedTable, setExpandedTable] = useState<string | null>(null);
-    const cancelledRef = useRef(false);
+    const searchRunSequenceRef = useRef(0);
+    const currentQueryIdRef = useRef('');
 
     const connections = useStore(state => state.connections);
     const theme = useStore(state => state.theme);
+    const disableLocalBackdropFilter = isMacLikePlatform();
 
     const conn = useMemo(() => connections.find(c => c.id === connectionId), [connections, connectionId]);
     const dbType = useMemo(() => (conn?.config?.type || 'mysql').toLowerCase(), [conn]);
 
     const wt = useMemo(() => {
         const isDark = theme === 'dark';
-        return buildOverlayWorkbenchTheme(isDark);
-    }, [theme]);
+        return buildOverlayWorkbenchTheme(isDark, { disableBackdropFilter: disableLocalBackdropFilter });
+    }, [disableLocalBackdropFilter, theme]);
 
     const buildConfig = useCallback(() => {
         if (!conn) return null;
@@ -88,71 +113,102 @@ const FindInDatabaseModal: React.FC<FindInDatabaseModalProps> = ({ open, onClose
         };
     }, [conn]);
 
+    const cancelActiveSearch = useCallback(() => {
+        searchRunSequenceRef.current += 1;
+        const queryId = currentQueryIdRef.current;
+        currentQueryIdRef.current = '';
+        setSearching(false);
+        if (queryId) {
+            void Promise.resolve(CancelQuery(queryId)).catch(() => undefined);
+        }
+    }, []);
+
+    useEffect(() => () => {
+        searchRunSequenceRef.current += 1;
+        const queryId = currentQueryIdRef.current;
+        currentQueryIdRef.current = '';
+        if (queryId) {
+            void Promise.resolve(CancelQuery(queryId)).catch(() => undefined);
+        }
+    }, []);
+
     const handleSearch = useCallback(async () => {
         const searchKeyword = keyword.trim();
         if (!searchKeyword) {
-            message.warning('请输入搜索关键字');
+            message.warning(t('find_in_database.message.keyword_required'));
             return;
         }
         const config = buildConfig();
         if (!config) {
-            message.error('未找到连接配置');
+            message.error(t('find_in_database.message.connection_config_not_found'));
             return;
         }
 
+        const searchRunSequence = ++searchRunSequenceRef.current;
+        const searchRunId = uuidv4();
+        const isCurrentRun = () => searchRunSequenceRef.current === searchRunSequence;
+
         setSearching(true);
         setResults([]);
+        setQueryFailureSummary(null);
         setExpandedTable(null);
-        cancelledRef.current = false;
 
         try {
-            // 1. 获取所有表
             const tablesRes = await DBGetTables(buildRpcConnectionConfig(config) as any, dbName);
-            if (!tablesRes.success) {
-                message.error('获取表列表失败: ' + tablesRes.message);
+            if (!isCurrentRun()) return;
+            if (!tablesRes.success || isTableMetadataIncomplete(tablesRes)) {
+                const detail = getTableMetadataIssueDetail(tablesRes);
+                const notify = tablesRes.success ? message.warning : message.error;
+                notify(t('find_in_database.message.get_tables_failed', { detail }));
                 setSearching(false);
                 return;
             }
-            const tableRows: any[] = Array.isArray(tablesRes.data) ? tablesRes.data : [];
-            const tableNames = tableRows.map((row: any) => Object.values(row)[0] as string).filter(Boolean);
+            const tableNames = normalizeTableNamesFromMetadataRows(tablesRes.data);
 
             if (tableNames.length === 0) {
-                message.info('当前数据库没有表');
+                message.info(t('find_in_database.message.no_tables'));
                 setSearching(false);
                 return;
             }
 
             setProgress({ current: 0, total: tableNames.length, tableName: '' });
 
-            // 2. 获取所有列信息（返回 any[]，含 tableName/name/type 字段）
             const allColsRes = await DBGetAllColumns(buildRpcConnectionConfig(config) as any, dbName);
+            if (!isCurrentRun()) return;
+            if (!allColsRes?.success) {
+                message.error(t('find_in_database.message.get_all_columns_failed', {
+                    detail: String(allColsRes?.message || ''),
+                }));
+                return;
+            }
             const allColumns: any[] = (allColsRes?.success && Array.isArray(allColsRes.data)) ? allColsRes.data : [];
+            if (allColsRes?.success && isTableMetadataIncomplete(allColsRes)) {
+                message.warning(getTableMetadataIssueDetail(allColsRes));
+            }
 
-            // 按表名分组
             const columnsByTable: Record<string, Array<{ name: string; type: string }>> = {};
             allColumns.forEach((col: any) => {
-                const tbl = col.tableName || '';
+                const tbl = getTableMetadataIdentity(dbType, col.tableName || '');
                 if (!columnsByTable[tbl]) columnsByTable[tbl] = [];
                 columnsByTable[tbl].push({ name: col.name, type: col.type || '' });
             });
 
             const searchResults: SearchResultItem[] = [];
+            const queryFailures: TableQueryFailure[] = [];
+            let attemptedTableCount = 0;
             const escapedKeyword = escapeLiteral(searchKeyword);
 
-            // 3. 逐表搜索
             for (let i = 0; i < tableNames.length; i++) {
-                if (cancelledRef.current) break;
+                if (!isCurrentRun()) return;
 
                 const tableName = tableNames[i];
                 setProgress({ current: i + 1, total: tableNames.length, tableName });
 
-                // 获取该表的文本列
-                const tableCols = columnsByTable[tableName] || [];
+                const tableCols = columnsByTable[getTableMetadataIdentity(dbType, tableName)] || [];
                 const textCols = tableCols.filter(c => isTextColumnType(c.type));
 
                 if (textCols.length === 0) continue;
 
-                // 构建 WHERE 子句
                 const castType = (dbType === 'sqlserver' || dbType === 'mssql') ? 'NVARCHAR(MAX)' : 'CHAR';
                 const whereConditions = textCols.map(c => {
                     const quotedCol = quoteIdentPart(dbType, c.name);
@@ -162,14 +218,37 @@ const FindInDatabaseModal: React.FC<FindInDatabaseModalProps> = ({ open, onClose
                     return `CAST(${quotedCol} AS ${castType}) LIKE '%${escapedKeyword}%'`;
                 });
 
-                const quotedTable = quoteIdentPart(dbType, tableName);
+                // MySQL permits a literal dot in an unqualified table name. Keep
+                // the legacy whole-name quoting there; PostgreSQL and other
+                // qualified-name dialects need segment-aware quoting.
+                const quotedTable = dbType.toLowerCase() === 'mysql'
+                    ? quoteIdentPart(dbType, tableName)
+                    : quoteQualifiedIdent(dbType, tableName);
                 const baseSql = `SELECT * FROM ${quotedTable} WHERE ${whereConditions.join(' OR ')}`;
                 const sql = buildLimitedSelectSQL(dbType, baseSql, MAX_MATCH_ROWS_PER_TABLE);
+                attemptedTableCount += 1;
+                const queryId = `database-search-${searchRunId}-${i}`;
 
                 try {
-                    const res = await DBQuery(buildRpcConnectionConfig(config) as any, dbName, sql);
+                    currentQueryIdRef.current = queryId;
+                    const res = await DBQueryApplicationWithCancel(
+                        buildRpcConnectionConfig(config) as any,
+                        dbName,
+                        sql,
+                        queryId,
+                    );
+                    if (!isCurrentRun()) return;
+                    if (currentQueryIdRef.current === queryId) {
+                        currentQueryIdRef.current = '';
+                    }
+                    if (!res.success) {
+                        queryFailures.push({
+                            tableName,
+                            detail: String(res.message || t('common.unknown')),
+                        });
+                        continue;
+                    }
                     if (res.success && Array.isArray(res.data) && res.data.length > 0) {
-                        // 检查哪些列实际匹配了
                         const matchedCols = new Set<string>();
                         const lowerKeyword = searchKeyword.toLowerCase();
                         res.data.forEach((row: any) => {
@@ -196,40 +275,64 @@ const FindInDatabaseModal: React.FC<FindInDatabaseModalProps> = ({ open, onClose
                             setResults([...searchResults]);
                         }
                     }
-                } catch {
-                    // 单表查询失败不中断整体搜索
+                } catch (error: any) {
+                    queryFailures.push({
+                        tableName,
+                        detail: String(error?.message || error || t('common.unknown')),
+                    });
+                } finally {
+                    if (currentQueryIdRef.current === queryId) {
+                        currentQueryIdRef.current = '';
+                    }
                 }
             }
 
-            if (!cancelledRef.current) {
+            if (isCurrentRun()) {
                 setResults([...searchResults]);
-                if (searchResults.length === 0) {
-                    message.info('未找到匹配的数据');
+                if (queryFailures.length > 0) {
+                    setQueryFailureSummary({
+                        attemptedCount: attemptedTableCount,
+                        failures: queryFailures,
+                    });
+                    const allFailed = queryFailures.length === attemptedTableCount;
+                    const summary = t(
+                        allFailed
+                            ? 'find_in_database.message.all_table_queries_failed'
+                            : 'find_in_database.message.partial_table_queries_failed',
+                        {
+                            failed: queryFailures.length,
+                            attempted: attemptedTableCount,
+                        },
+                    );
+                    (allFailed ? message.error : message.warning)(summary);
+                } else if (searchResults.length === 0) {
+                    message.info(t('find_in_database.message.no_matches'));
                 }
             }
         } catch (e: any) {
-            message.error('搜索出错: ' + (e?.message || String(e)));
+            if (!isCurrentRun()) return;
+            message.error(t('find_in_database.message.search_failed', { detail: e?.message || String(e) }));
         } finally {
-            setSearching(false);
+            if (isCurrentRun()) setSearching(false);
         }
-    }, [keyword, matchMode, dbName, dbType, buildConfig]);
+    }, [keyword, matchMode, dbName, dbType, buildConfig, t]);
 
     const handleCancel = useCallback(() => {
-        cancelledRef.current = true;
-    }, []);
+        cancelActiveSearch();
+    }, [cancelActiveSearch]);
 
     const handleClose = useCallback(() => {
-        cancelledRef.current = true;
+        cancelActiveSearch();
         setResults([]);
+        setQueryFailureSummary(null);
         setExpandedTable(null);
         setProgress({ current: 0, total: 0, tableName: '' });
         onClose();
-    }, [onClose]);
+    }, [cancelActiveSearch, onClose]);
 
-    // 汇总表的列定义
     const summaryColumns = useMemo(() => [
         {
-            title: '表名',
+            title: t('find_in_database.column.table_name'),
             dataIndex: 'tableName',
             key: 'tableName',
             width: 220,
@@ -241,7 +344,7 @@ const FindInDatabaseModal: React.FC<FindInDatabaseModalProps> = ({ open, onClose
             ),
         },
         {
-            title: '匹配列',
+            title: t('find_in_database.column.matched_columns'),
             dataIndex: 'matchedColumns',
             key: 'matchedColumns',
             render: (cols: string[]) => (
@@ -253,7 +356,7 @@ const FindInDatabaseModal: React.FC<FindInDatabaseModalProps> = ({ open, onClose
             ),
         },
         {
-            title: '命中行数',
+            title: t('find_in_database.column.match_count'),
             dataIndex: 'matchCount',
             key: 'matchCount',
             width: 100,
@@ -265,12 +368,12 @@ const FindInDatabaseModal: React.FC<FindInDatabaseModalProps> = ({ open, onClose
             ),
         },
         {
-            title: '操作',
+            title: t('find_in_database.column.action'),
             key: 'action',
             width: 80,
             align: 'center' as const,
             render: (_: any, record: SearchResultItem) => (
-                <Tooltip title={expandedTable === record.tableName ? '收起详情' : '查看详情'}>
+                <Tooltip title={expandedTable === record.tableName ? t('find_in_database.tooltip.collapse_details') : t('find_in_database.tooltip.view_details')}>
                     <Button
                         type="text"
                         size="small"
@@ -281,9 +384,8 @@ const FindInDatabaseModal: React.FC<FindInDatabaseModalProps> = ({ open, onClose
                 </Tooltip>
             ),
         },
-    ], [wt, expandedTable]);
+    ], [wt, expandedTable, t]);
 
-    // 展开的详情行 - 动态列
     const expandedResult = useMemo(() => {
         if (!expandedTable) return null;
         return results.find(r => r.tableName === expandedTable);
@@ -320,7 +422,7 @@ const FindInDatabaseModal: React.FC<FindInDatabaseModalProps> = ({ open, onClose
             title={
                 <span style={{ color: wt.titleText, fontWeight: 600 }}>
                     <SearchOutlined style={{ marginRight: 8, color: wt.iconColor }} />
-                    在数据库中搜索 — {dbName}
+                    {t('find_in_database.title', { dbName })}
                 </span>
             }
             open={open}
@@ -339,13 +441,12 @@ const FindInDatabaseModal: React.FC<FindInDatabaseModalProps> = ({ open, onClose
                 header: { background: 'transparent', borderBottom: 'none', paddingBottom: 8 },
                 body: { paddingTop: 8 },
             }}
-            destroyOnClose
+            destroyOnHidden
         >
             <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-                {/* 搜索栏 */}
                 <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                     <Input
-                        placeholder="输入要搜索的字符串..."
+                        placeholder={t('find_in_database.placeholder.keyword')}
                         value={keyword}
                         onChange={e => setKeyword(e.target.value)}
                         onPressEnter={!searching ? handleSearch : undefined}
@@ -359,22 +460,21 @@ const FindInDatabaseModal: React.FC<FindInDatabaseModalProps> = ({ open, onClose
                         disabled={searching}
                         style={{ width: 110 }}
                         options={[
-                            { label: '包含', value: 'contains' },
-                            { label: '精确匹配', value: 'exact' },
+                            { label: t('find_in_database.match.contains'), value: 'contains' },
+                            { label: t('find_in_database.match.exact'), value: 'exact' },
                         ]}
                     />
                     {searching ? (
                         <Button icon={<StopOutlined />} danger onClick={handleCancel}>
-                            取消
+                            {t('common.cancel')}
                         </Button>
                     ) : (
                         <Button type="primary" icon={<SearchOutlined />} onClick={handleSearch} disabled={!keyword.trim()}>
-                            搜索
+                            {t('common.search')}
                         </Button>
                     )}
                 </div>
 
-                {/* 进度条 */}
                 {searching && (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                         <Progress
@@ -384,17 +484,45 @@ const FindInDatabaseModal: React.FC<FindInDatabaseModalProps> = ({ open, onClose
                             strokeColor={wt.iconColor}
                         />
                         <span style={{ fontSize: 12, color: wt.mutedText }}>
-                            正在搜索 {progress.tableName}... ({progress.current}/{progress.total})
+                            {t('find_in_database.progress.searching_table', {
+                                table: progress.tableName,
+                                current: progress.current,
+                                total: progress.total,
+                            })}
                         </span>
                     </div>
                 )}
 
-                {/* 结果汇总表 */}
+                {queryFailureSummary && (
+                    <Alert
+                        type={queryFailureSummary.failures.length === queryFailureSummary.attemptedCount ? 'error' : 'warning'}
+                        showIcon
+                        message={t(
+                            queryFailureSummary.failures.length === queryFailureSummary.attemptedCount
+                                ? 'find_in_database.message.all_table_queries_failed'
+                                : 'find_in_database.message.partial_table_queries_failed',
+                            {
+                                failed: queryFailureSummary.failures.length,
+                                attempted: queryFailureSummary.attemptedCount,
+                            },
+                        )}
+                        description={(
+                            <ul style={{ margin: 0, paddingLeft: 20 }}>
+                                {queryFailureSummary.failures.map(failure => (
+                                    <li key={failure.tableName}>
+                                        <strong>{failure.tableName}</strong>: {failure.detail}
+                                    </li>
+                                ))}
+                            </ul>
+                        )}
+                    />
+                )}
+
                 {results.length > 0 && (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                         <div style={{ fontSize: 13, color: wt.mutedText, fontWeight: 500 }}>
-                            找到 {results.length} 个表包含匹配数据
-                            {searching && '（搜索进行中...）'}
+                            {t('find_in_database.summary.found_tables', { count: results.length })}
+                            {searching && t('find_in_database.summary.searching')}
                         </div>
                         <Table
                             dataSource={results}
@@ -415,7 +543,6 @@ const FindInDatabaseModal: React.FC<FindInDatabaseModalProps> = ({ open, onClose
                     </div>
                 )}
 
-                {/* 详情展开 */}
                 {expandedResult && (
                     <div style={{
                         border: wt.sectionBorder,
@@ -435,9 +562,9 @@ const FindInDatabaseModal: React.FC<FindInDatabaseModalProps> = ({ open, onClose
                         }}>
                             <span>
                                 <DatabaseOutlined style={{ marginRight: 6 }} />
-                                {expandedResult.tableName} — 匹配行详情
+                                {t('find_in_database.detail.title', { table: expandedResult.tableName })}
                             </span>
-                            <Tag color="blue">{expandedResult.rows.length} 行</Tag>
+                            <Tag color="blue">{t('find_in_database.detail.row_count', { count: expandedResult.rows.length })}</Tag>
                         </div>
                         <Table
                             dataSource={expandedResult.rows.map((row, i) => ({ ...row, __rowIdx: i }))}
@@ -451,9 +578,8 @@ const FindInDatabaseModal: React.FC<FindInDatabaseModalProps> = ({ open, onClose
                     </div>
                 )}
 
-                {/* 无结果且搜索完成 */}
-                {!searching && results.length === 0 && progress.total > 0 && (
-                    <Empty description="未找到匹配的数据" style={{ margin: '24px 0' }} />
+                {!searching && results.length === 0 && progress.total > 0 && !queryFailureSummary && (
+                    <Empty description={t('find_in_database.message.no_matches')} style={{ margin: '24px 0' }} />
                 )}
             </div>
         </Modal>

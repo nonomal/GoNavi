@@ -2,64 +2,15 @@ package app
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
-	"GoNavi-Wails/internal/connection"
+	"github.com/xuri/excelize/v2"
 )
-
-type fakeExportQueryDB struct {
-	data []map[string]interface{}
-	cols []string
-	err  error
-
-	lastQuery          string
-	lastContextTimeout time.Duration
-	hasContextDeadline bool
-}
-
-func (f *fakeExportQueryDB) Connect(config connection.ConnectionConfig) error { return nil }
-func (f *fakeExportQueryDB) Close() error                                     { return nil }
-func (f *fakeExportQueryDB) Ping() error                                      { return nil }
-func (f *fakeExportQueryDB) Query(query string) ([]map[string]interface{}, []string, error) {
-	f.lastQuery = query
-	return f.data, f.cols, f.err
-}
-func (f *fakeExportQueryDB) QueryContext(ctx context.Context, query string) ([]map[string]interface{}, []string, error) {
-	f.lastQuery = query
-	if deadline, ok := ctx.Deadline(); ok {
-		f.hasContextDeadline = true
-		f.lastContextTimeout = time.Until(deadline)
-	}
-	return f.data, f.cols, f.err
-}
-func (f *fakeExportQueryDB) Exec(query string) (int64, error) { return 0, nil }
-func (f *fakeExportQueryDB) GetDatabases() ([]string, error)  { return nil, nil }
-func (f *fakeExportQueryDB) GetTables(dbName string) ([]string, error) {
-	return nil, nil
-}
-func (f *fakeExportQueryDB) GetCreateStatement(dbName, tableName string) (string, error) {
-	return "", nil
-}
-func (f *fakeExportQueryDB) GetColumns(dbName, tableName string) ([]connection.ColumnDefinition, error) {
-	return nil, nil
-}
-func (f *fakeExportQueryDB) GetAllColumns(dbName string) ([]connection.ColumnDefinitionWithTable, error) {
-	return nil, nil
-}
-func (f *fakeExportQueryDB) GetIndexes(dbName, tableName string) ([]connection.IndexDefinition, error) {
-	return nil, nil
-}
-func (f *fakeExportQueryDB) GetForeignKeys(dbName, tableName string) ([]connection.ForeignKeyDefinition, error) {
-	return nil, nil
-}
-func (f *fakeExportQueryDB) GetTriggers(dbName, tableName string) ([]connection.TriggerDefinition, error) {
-	return nil, nil
-}
 
 func TestFormatExportCellText_FloatNoScientificNotation(t *testing.T) {
 	got := formatExportCellText(1.445663e+06)
@@ -68,6 +19,194 @@ func TestFormatExportCellText_FloatNoScientificNotation(t *testing.T) {
 	}
 	if got != "1445663" {
 		t.Fatalf("浮点整值导出异常，want=%q got=%q", "1445663", got)
+	}
+}
+
+func TestWriteRowsToFile_CommentHeadersKeepOriginalDataKeys(t *testing.T) {
+	data := []map[string]interface{}{{"id": 1, "name": "alice", "note": "keep"}, {"id": 2, "name": "bob", "note": "also keep"}}
+	for _, format := range []string{"csv", "md", "html", "xlsx", "json", "sql"} {
+		t.Run(format, func(t *testing.T) {
+			f, err := os.CreateTemp(t.TempDir(), "comment-headers-*."+format)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			var options ExportFileOptions
+			if err := json.Unmarshal([]byte(`{"columnComments":{"id":"Identifier","name":"Name | <label>","note":" "},"xlsxMaxRowsPerSheet":1,"insertSQLDialect":"mysql","insertSQLTargetTable":"users"}`), &options); err != nil {
+				t.Fatal(err)
+			}
+			options.Format = format
+			if err := writeRowsToFile(f, data, []string{"id", "name", "note"}, options); err != nil {
+				t.Fatal(err)
+			}
+			if format == "xlsx" {
+				book, err := excelize.OpenFile(f.Name())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer book.Close()
+				for index, sheet := range book.GetSheetList() {
+					rows, err := book.GetRows(sheet)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(rows) != 2 || strings.Join(rows[0], ",") != "Identifier,Name | <label>,note" || rows[1][1] != data[index]["name"] {
+						t.Fatalf("headers or values changed: %v", rows)
+					}
+				}
+				return
+			}
+			payload, err := os.ReadFile(f.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := string(payload)
+			wants := map[string][]string{
+				"csv":  {"Identifier,Name | <label>,note\n", "1,alice,keep\n"},
+				"md":   {"| Identifier | Name \\| <label> | note |", "| 1 | alice | keep |"},
+				"html": {"<th>Identifier</th><th>Name | &lt;label&gt;</th><th>note</th>", "<td>1</td><td>alice</td><td>keep</td>"},
+				"json": {`"id": 1`, `"name": "alice"`},
+				"sql":  {"`id`, `name`, `note`", "'alice'"},
+			}
+			for _, want := range wants[format] {
+				if !strings.Contains(text, want) {
+					t.Fatalf("%s missing %q: %s", format, want, text)
+				}
+			}
+		})
+	}
+}
+
+func TestBuildExportTableSelectQuery_QuotesRequestedColumnsInOrder(t *testing.T) {
+	got := buildExportTableSelectQuery(
+		"mysql",
+		"audit.users",
+		[]string{"display name", " id "},
+	)
+	want := "SELECT `display name`, ` id ` FROM `audit`.`users`"
+	if got != want {
+		t.Fatalf("整表选列查询异常，want=%q got=%q", want, got)
+	}
+
+	got = buildExportTableSelectQuery("postgres", "public.users", nil)
+	want = `SELECT * FROM "public"."users"`
+	if got != want {
+		t.Fatalf("未指定列时应保持 SELECT * 兼容行为，want=%q got=%q", want, got)
+	}
+}
+
+func TestWriteRowsToFile_TabularFormatsExportNilAsEmptyCell(t *testing.T) {
+	var nilTime *time.Time
+	data := []map[string]interface{}{
+		{"id": 1, "nullable": nil, "nullable_time": nilTime, "tail": "end"},
+	}
+	columns := []string{"id", "nullable", "nullable_time", "tail"}
+
+	for _, format := range []string{"csv", "md", "html", "xlsx"} {
+		t.Run(format, func(t *testing.T) {
+			f, err := os.CreateTemp("", fmt.Sprintf("gonavi-export-null-*.%s", format))
+			if err != nil {
+				t.Fatalf("创建临时文件失败: %v", err)
+			}
+			defer os.Remove(f.Name())
+			defer f.Close()
+
+			if err := writeRowsToFile(f, data, columns, ExportFileOptions{Format: format}); err != nil {
+				t.Fatalf("写入 %s 失败: %v", format, err)
+			}
+
+			if format == "xlsx" {
+				workbook, err := excelize.OpenFile(f.Name())
+				if err != nil {
+					t.Fatalf("打开 xlsx 失败: %v", err)
+				}
+				defer workbook.Close()
+				rows, err := workbook.GetRows("Sheet1")
+				if err != nil {
+					t.Fatalf("读取 xlsx 失败: %v", err)
+				}
+				if len(rows) < 2 || len(rows[1]) < 4 || rows[1][1] != "" || rows[1][2] != "" {
+					t.Fatalf("xlsx 实际 nil 应导出为空单元格，rows=%v", rows)
+				}
+				return
+			}
+
+			contentBytes, err := os.ReadFile(f.Name())
+			if err != nil {
+				t.Fatalf("读取 %s 失败: %v", format, err)
+			}
+			content := string(contentBytes)
+			switch format {
+			case "csv":
+				if !strings.Contains(content, "1,,,end") {
+					t.Fatalf("csv 实际 nil 应导出为空单元格: %q", content)
+				}
+			case "md":
+				if !strings.Contains(content, "| 1 |  |  | end |") {
+					t.Fatalf("markdown 实际 nil 应导出为空单元格: %q", content)
+				}
+			case "html":
+				if !strings.Contains(content, "<td>1</td><td></td><td></td><td>end</td>") {
+					t.Fatalf("html 实际 nil 应导出为空单元格: %q", content)
+				}
+			}
+		})
+	}
+}
+
+func TestWriteRowsToFile_ProjectsColumnsFromExportOptions(t *testing.T) {
+	f, err := os.CreateTemp("", "gonavi-export-buffered-selected-columns-*.csv")
+	if err != nil {
+		t.Fatalf("创建临时文件失败: %v", err)
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+
+	data := []map[string]interface{}{
+		{"id": 1, " name ": "alice", "note": "internal"},
+	}
+	columns := []string{"id", " name ", "note"}
+	if err := writeRowsToFile(f, data, columns, ExportFileOptions{
+		Format:  "csv",
+		Columns: []string{" name ", "id", " name ", "   "},
+	}); err != nil {
+		t.Fatalf("写入 csv 失败: %v", err)
+	}
+
+	contentBytes, err := os.ReadFile(f.Name())
+	if err != nil {
+		t.Fatalf("读取导出文件失败: %v", err)
+	}
+	content := strings.TrimPrefix(string(contentBytes), "\uFEFF")
+	want := "\" name \",id\nalice,1\n"
+	if content != want {
+		t.Fatalf("缓冲导出未按 options.Columns 投影，want=%q got=%q", want, content)
+	}
+}
+
+func TestWriteRowsToFile_RejectsExplicitEmptyColumnSelection(t *testing.T) {
+	data := []map[string]interface{}{{"id": 1}}
+	columns := []string{"id"}
+	for name, selectedColumns := range map[string][]string{
+		"empty":      {},
+		"blank-only": {"", "   "},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, err := os.CreateTemp("", "gonavi-export-empty-columns-*.csv")
+			if err != nil {
+				t.Fatalf("创建临时文件失败: %v", err)
+			}
+			defer os.Remove(f.Name())
+			defer f.Close()
+
+			err = writeRowsToFile(f, data, columns, ExportFileOptions{
+				Format:  "csv",
+				Columns: selectedColumns,
+			})
+			if err == nil || !strings.Contains(err.Error(), "at least one export column must be selected") {
+				t.Fatalf("显式空选列应拒绝导出，err=%v", err)
+			}
+		})
 	}
 }
 
@@ -84,7 +223,7 @@ func TestWriteRowsToFile_Markdown_NumberKeepPlainText(t *testing.T) {
 	}
 	columns := []string{"id"}
 
-	if err := writeRowsToFile(f, data, columns, "md"); err != nil {
+	if err := writeRowsToFile(f, data, columns, ExportFileOptions{Format: "md"}); err != nil {
 		t.Fatalf("写入 md 失败: %v", err)
 	}
 
@@ -114,7 +253,7 @@ func TestWriteRowsToFile_JSON_NumberKeepPlainText(t *testing.T) {
 	}
 	columns := []string{"id"}
 
-	if err := writeRowsToFile(f, data, columns, "json"); err != nil {
+	if err := writeRowsToFile(f, data, columns, ExportFileOptions{Format: "json"}); err != nil {
 		t.Fatalf("写入 json 失败: %v", err)
 	}
 
@@ -141,6 +280,90 @@ func TestWriteRowsToFile_JSON_NumberKeepPlainText(t *testing.T) {
 	}
 }
 
+// 回归：encoding/json 默认把 < > & 转成 \u003c \u003e \u0026。导出的是数据文件
+// 而不是 HTML 片段，这种转义只会让用户看到一堆 \u00xx，与库里的值对不上。
+func TestWriteRowsToFile_JSON_DoesNotEscapeHTMLCharacters(t *testing.T) {
+	f, err := os.CreateTemp("", "gonavi-export-html-*.json")
+	if err != nil {
+		t.Fatalf("创建临时文件失败: %v", err)
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+
+	data := []map[string]interface{}{
+		{
+			"expr": "a > b && c < d",
+			"html": `<div class="x">A&B</div>`,
+			"quote": `He said "hi"`,
+			"path":  `C:\tmp\a.txt`,
+			"uni":   "中文 & <tag>",
+		},
+	}
+	if err := writeRowsToFile(f, data, []string{"expr", "html", "quote", "path", "uni"}, ExportFileOptions{Format: "json"}); err != nil {
+		t.Fatalf("写入 json 失败: %v", err)
+	}
+
+	contentBytes, err := os.ReadFile(f.Name())
+	if err != nil {
+		t.Fatalf("读取 json 失败: %v", err)
+	}
+	content := string(contentBytes)
+	for _, escaped := range []string{`\u003c`, `\u003e`, `\u0026`} {
+		if strings.Contains(content, escaped) {
+			t.Fatalf("json 导出不应把 %s 转义: %s", escaped, content)
+		}
+	}
+	if !strings.Contains(content, `a > b && c < d`) {
+		t.Fatalf("原始字符应原样保留: %s", content)
+	}
+
+	// 关闭 HTML 转义不能破坏 JSON 合法性：引号与反斜杠仍须正确转义。
+	var decoded []map[string]interface{}
+	if err := json.Unmarshal(contentBytes, &decoded); err != nil {
+		t.Fatalf("导出内容不是合法 JSON: %v", err)
+	}
+	if len(decoded) != 1 {
+		t.Fatalf("期望 1 行，实际 %d", len(decoded))
+	}
+	if decoded[0]["quote"] != `He said "hi"` {
+		t.Fatalf("引号往返失败: %#v", decoded[0]["quote"])
+	}
+	if decoded[0]["path"] != `C:\tmp\a.txt` {
+		t.Fatalf("反斜杠往返失败: %#v", decoded[0]["path"])
+	}
+}
+
+func TestWriteRowsToFile_JSONKeepsNilAsJSONNull(t *testing.T) {
+	f, err := os.CreateTemp("", "gonavi-export-null-*.json")
+	if err != nil {
+		t.Fatalf("创建临时文件失败: %v", err)
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+
+	if err := writeRowsToFile(
+		f,
+		[]map[string]interface{}{{"nullable": nil}},
+		[]string{"nullable"},
+		ExportFileOptions{Format: "json"},
+	); err != nil {
+		t.Fatalf("写入 json 失败: %v", err)
+	}
+
+	contentBytes, err := os.ReadFile(f.Name())
+	if err != nil {
+		t.Fatalf("读取 json 失败: %v", err)
+	}
+	var decoded []map[string]interface{}
+	if err := json.Unmarshal(contentBytes, &decoded); err != nil {
+		t.Fatalf("解析 json 失败: %v", err)
+	}
+	value, exists := decoded[0]["nullable"]
+	if !exists || value != nil {
+		t.Fatalf("JSON 导出应保留 null 语义，decoded=%v", decoded)
+	}
+}
+
 func TestNormalizeExportJSONValue_LocalDateTimeString_NoTimezoneShift(t *testing.T) {
 	originalLocal := time.Local
 	time.Local = time.FixedZone("UTC+8", 8*60*60)
@@ -161,6 +384,24 @@ func TestFormatExportCellText_TimeValue_KeepWallClock(t *testing.T) {
 	got := formatExportCellText(utc)
 	if got != "2026-04-07 10:44:32" {
 		t.Fatalf("time.Time 导出应保持原始钟表时间，want=%q got=%q", "2026-04-07 10:44:32", got)
+	}
+}
+
+func TestFormatExportCellText_StringRFC3339_KeepWallClock(t *testing.T) {
+	originalLocal := time.Local
+	time.Local = time.FixedZone("UTC+8", 8*60*60)
+	defer func() { time.Local = originalLocal }()
+
+	got := formatExportCellText("2026-04-07T10:44:32Z")
+	if got != "2026-04-07 10:44:32" {
+		t.Fatalf("字符串时间导出应保持原始钟表时间，want=%q got=%q", "2026-04-07 10:44:32", got)
+	}
+}
+
+func TestFormatExportCellText_PlainString_Untouched(t *testing.T) {
+	got := formatExportCellText("plain export payload without timezone marker")
+	if got != "plain export payload without timezone marker" {
+		t.Fatalf("普通字符串不应被改写，got=%q", got)
 	}
 }
 
@@ -204,69 +445,6 @@ func TestNormalizeExportJSONValue_TimeValue_KeepWallClock(t *testing.T) {
 	}
 }
 
-func TestQueryDataForExport_UsesMinimumTimeout(t *testing.T) {
-	fake := &fakeExportQueryDB{
-		data: []map[string]interface{}{{"v": 1}},
-		cols: []string{"v"},
-	}
-	_, _, err := queryDataForExport(fake, connection.ConnectionConfig{Timeout: 10}, "SELECT 1")
-	if err != nil {
-		t.Fatalf("queryDataForExport 返回错误: %v", err)
-	}
-	if !fake.hasContextDeadline {
-		t.Fatal("queryDataForExport 应设置 context deadline")
-	}
-	if fake.lastQuery != "SELECT 1" {
-		t.Fatalf("queryDataForExport 查询语句异常，want=%q got=%q", "SELECT 1", fake.lastQuery)
-	}
-	lowerBound := minExportQueryTimeout - 5*time.Second
-	upperBound := minExportQueryTimeout + 5*time.Second
-	if fake.lastContextTimeout < lowerBound || fake.lastContextTimeout > upperBound {
-		t.Fatalf("导出最小超时异常，want≈%s got=%s", minExportQueryTimeout, fake.lastContextTimeout)
-	}
-}
-
-func TestQueryDataForExport_UsesLargerConfiguredTimeout(t *testing.T) {
-	fake := &fakeExportQueryDB{
-		data: []map[string]interface{}{{"v": 1}},
-		cols: []string{"v"},
-	}
-	_, _, err := queryDataForExport(fake, connection.ConnectionConfig{Timeout: 900}, "SELECT 1")
-	if err != nil {
-		t.Fatalf("queryDataForExport 返回错误: %v", err)
-	}
-	if !fake.hasContextDeadline {
-		t.Fatal("queryDataForExport 应设置 context deadline")
-	}
-	expected := 900 * time.Second
-	lowerBound := expected - 5*time.Second
-	upperBound := expected + 5*time.Second
-	if fake.lastContextTimeout < lowerBound || fake.lastContextTimeout > upperBound {
-		t.Fatalf("导出配置超时异常，want≈%s got=%s", expected, fake.lastContextTimeout)
-	}
-}
-
-func TestGetExportQueryTimeout_ClickHouseUsesLongerMinimum(t *testing.T) {
-	timeout := getExportQueryTimeout(connection.ConnectionConfig{
-		Type:    "clickhouse",
-		Timeout: 30,
-	})
-	if timeout != minClickHouseExportQueryTimeout {
-		t.Fatalf("clickhouse 导出超时下限异常，want=%s got=%s", minClickHouseExportQueryTimeout, timeout)
-	}
-}
-
-func TestGetExportQueryTimeout_CustomClickHouseUsesLongerMinimum(t *testing.T) {
-	timeout := getExportQueryTimeout(connection.ConnectionConfig{
-		Type:    "custom",
-		Driver:  "clickhouse",
-		Timeout: 30,
-	})
-	if timeout != minClickHouseExportQueryTimeout {
-		t.Fatalf("custom clickhouse 导出超时下限异常，want=%s got=%s", minClickHouseExportQueryTimeout, timeout)
-	}
-}
-
 func TestWriteRowsToFile_HTML_EscapeAndStyle(t *testing.T) {
 	f, err := os.CreateTemp("", "gonavi-export-*.html")
 	if err != nil {
@@ -284,7 +462,7 @@ func TestWriteRowsToFile_HTML_EscapeAndStyle(t *testing.T) {
 	}
 	columns := []string{"name", "note", "nullable"}
 
-	if err := writeRowsToFile(f, data, columns, "html"); err != nil {
+	if err := writeRowsToFile(f, data, columns, ExportFileOptions{Format: "html"}); err != nil {
 		t.Fatalf("写入 html 失败: %v", err)
 	}
 
@@ -312,7 +490,7 @@ func TestWriteRowsToFile_HTML_EscapeAndStyle(t *testing.T) {
 	if !strings.Contains(content, "line1<br>line2") {
 		t.Fatalf("html 导出换行未转为 <br>: %s", content)
 	}
-	if !strings.Contains(content, "<td>NULL</td>") {
+	if !strings.Contains(content, "<td></td>") {
 		t.Fatalf("html 导出空值显示异常: %s", content)
 	}
 }
@@ -327,7 +505,7 @@ func TestWriteRowsToFile_HTML_EscapeHeader(t *testing.T) {
 
 	columnName := "<b>name</b>"
 	data := []map[string]interface{}{{columnName: "ok"}}
-	if err := writeRowsToFile(f, data, []string{columnName}, "html"); err != nil {
+	if err := writeRowsToFile(f, data, []string{columnName}, ExportFileOptions{Format: "html"}); err != nil {
 		t.Fatalf("写入 html 失败: %v", err)
 	}
 	contentBytes, _ := os.ReadFile(f.Name())
@@ -337,16 +515,55 @@ func TestWriteRowsToFile_HTML_EscapeHeader(t *testing.T) {
 	}
 }
 
-func TestFormatImportSQLValue_NormalizesTimestampWithoutTimezone(t *testing.T) {
-	got := formatImportSQLValue("postgres", "timestamp without time zone", "2026-01-21T18:32:26+08:00")
-	if got != "'2026-01-21 18:32:26'" {
-		t.Fatalf("时间字面量归一化异常，want=%q got=%q", "'2026-01-21 18:32:26'", got)
+func TestWriteRowsToFile_XLSX_SplitsByMaxRowsPerSheet(t *testing.T) {
+	f, err := os.CreateTemp("", "gonavi-export-*.xlsx")
+	if err != nil {
+		t.Fatalf("创建临时文件失败: %v", err)
 	}
-}
+	defer os.Remove(f.Name())
+	defer f.Close()
 
-func TestFormatImportSQLValue_LeavesTextLiteralUntouched(t *testing.T) {
-	got := formatImportSQLValue("postgres", "text", "2026-01-21T18:32:26+08:00")
-	if got != "'2026-01-21T18:32:26+08:00'" {
-		t.Fatalf("文本字段不应被归一化，want=%q got=%q", "'2026-01-21T18:32:26+08:00'", got)
+	data := []map[string]interface{}{
+		{"id": 1, "name": "alice"},
+		{"id": 2, "name": "bob"},
+		{"id": 3, "name": "carol"},
+	}
+	columns := []string{"id", "name"}
+
+	if err := writeRowsToFile(f, data, columns, ExportFileOptions{
+		Format:              "xlsx",
+		XLSXMaxRowsPerSheet: 2,
+	}); err != nil {
+		t.Fatalf("写入 xlsx 失败: %v", err)
+	}
+
+	workbook, err := excelize.OpenFile(f.Name())
+	if err != nil {
+		t.Fatalf("打开 xlsx 失败: %v", err)
+	}
+	defer workbook.Close()
+
+	sheets := workbook.GetSheetList()
+	if len(sheets) != 2 {
+		t.Fatalf("sheet 数量异常，want=2 got=%d (%v)", len(sheets), sheets)
+	}
+
+	rows1, err := workbook.GetRows("Sheet1")
+	if err != nil {
+		t.Fatalf("读取 Sheet1 失败: %v", err)
+	}
+	if len(rows1) != 3 {
+		t.Fatalf("Sheet1 行数异常，want=3 got=%d", len(rows1))
+	}
+
+	rows2, err := workbook.GetRows("Sheet2")
+	if err != nil {
+		t.Fatalf("读取 Sheet2 失败: %v", err)
+	}
+	if len(rows2) != 2 {
+		t.Fatalf("Sheet2 行数异常，want=2 got=%d", len(rows2))
+	}
+	if rows2[1][1] != "carol" {
+		t.Fatalf("Sheet2 数据异常，want=%q got=%q", "carol", rows2[1][1])
 	}
 }

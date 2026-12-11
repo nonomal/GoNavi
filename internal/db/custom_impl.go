@@ -18,24 +18,57 @@ type CustomDB struct {
 }
 
 func (c *CustomDB) Connect(config connection.ConnectionConfig) error {
-	if config.Driver == "" || config.DSN == "" {
+	driver := strings.TrimSpace(config.Driver)
+	dsn := strings.TrimSpace(config.DSN)
+	if driver == "" || dsn == "" {
 		return fmt.Errorf("driver and dsn are required for custom connection")
+	}
+	if strings.EqualFold(driver, "mysql") {
+		dsn = normalizeMySQLRawDSNCompatibilityParams(dsn)
 	}
 
 	// Verify driver is registered (implicit check by sql.Open)
 	// We might not need explicit check, sql.Open will fail or Ping will fail if driver not found.
 
-	db, err := sql.Open(config.Driver, config.DSN)
+	db, err := sql.Open(driver, dsn)
 	if err != nil {
-		return fmt.Errorf("打开数据库连接失败：%w", err)
+		return formatCustomDriverOpenError(driver, err)
 	}
+	configureSQLConnectionPool(db, driver, config)
 	c.conn = db
-	c.driver = config.Driver
+	c.driver = driver
 	c.pingTimeout = getConnectTimeout(config)
 	if err := c.Ping(); err != nil {
-		return fmt.Errorf("连接建立后验证失败：%w", err)
+		_ = db.Close()
+		c.conn = nil
+		return wrapDatabaseConnectionVerifyError(err)
 	}
 	return nil
+}
+
+func formatCustomDriverOpenError(driver string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "unknown driver") {
+		if isLikelySystemODBCDriverName(driver) {
+			return fmt.Errorf("%s%w", localizedDriverRuntimeText("db.backend.error.custom_driver_system_odbc_unsupported_prefix", map[string]any{
+				"driver": driver,
+			}), err)
+		}
+		return fmt.Errorf("%s%w", localizedDriverRuntimeText("db.backend.error.custom_driver_unregistered_prefix", map[string]any{
+			"driver": driver,
+		}), err)
+	}
+	return wrapDatabaseConnectionOpenError(err)
+}
+
+func isLikelySystemODBCDriverName(driver string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(driver))
+	return strings.Contains(normalized, "odbc") ||
+		strings.Contains(normalized, "jdbc") ||
+		strings.Contains(normalized, "intersystems") ||
+		strings.Contains(normalized, "iris")
 }
 
 func (c *CustomDB) Close() error {
@@ -47,7 +80,7 @@ func (c *CustomDB) Close() error {
 
 func (c *CustomDB) Ping() error {
 	if c.conn == nil {
-		return fmt.Errorf("连接未打开")
+		return localizedDatabaseRuntimeError("db.backend.error.connection_not_open", nil)
 	}
 	timeout := c.pingTimeout
 	if timeout <= 0 {
@@ -60,7 +93,7 @@ func (c *CustomDB) Ping() error {
 
 func (c *CustomDB) QueryContext(ctx context.Context, query string) ([]map[string]interface{}, []string, error) {
 	if c.conn == nil {
-		return nil, nil, fmt.Errorf("连接未打开")
+		return nil, nil, localizedDatabaseRuntimeError("db.backend.error.connection_not_open", nil)
 	}
 
 	rows, err := c.conn.QueryContext(ctx, query)
@@ -69,25 +102,50 @@ func (c *CustomDB) QueryContext(ctx context.Context, query string) ([]map[string
 	}
 	defer rows.Close()
 
-	return scanRows(rows)
+	return scanRowsForDialectContext(ctx, rows, c.scanDialect())
 }
 
 func (c *CustomDB) Query(query string) ([]map[string]interface{}, []string, error) {
 	if c.conn == nil {
-		return nil, nil, fmt.Errorf("连接未打开")
+		return nil, nil, localizedDatabaseRuntimeError("db.backend.error.connection_not_open", nil)
 	}
 
-	rows, err := c.conn.Query(query)
+	rows, err := c.conn.QueryContext(metadataContextFor(c), query)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer rows.Close()
-	return scanRows(rows)
+	return scanRowsForDialect(rows, c.scanDialect())
+}
+
+func (c *CustomDB) StreamQueryContext(ctx context.Context, query string, consumer QueryStreamConsumer) error {
+	if c.conn == nil {
+		return fmt.Errorf("连接未打开")
+	}
+
+	rows, err := c.conn.QueryContext(ctx, query)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	return streamRowsForDialect(rows, c.scanDialect(), consumer)
+}
+
+func (c *CustomDB) StreamQuery(query string, consumer QueryStreamConsumer) error {
+	return c.StreamQueryContext(context.Background(), query, consumer)
+}
+
+func (c *CustomDB) scanDialect() string {
+	if strings.EqualFold(strings.TrimSpace(c.driver), "mysql") {
+		return "mysql"
+	}
+	return ""
 }
 
 func (c *CustomDB) ExecContext(ctx context.Context, query string) (int64, error) {
 	if c.conn == nil {
-		return 0, fmt.Errorf("连接未打开")
+		return 0, localizedDatabaseRuntimeError("db.backend.error.connection_not_open", nil)
 	}
 	res, err := c.conn.ExecContext(ctx, query)
 	if err != nil {
@@ -98,7 +156,7 @@ func (c *CustomDB) ExecContext(ctx context.Context, query string) (int64, error)
 
 func (c *CustomDB) Exec(query string) (int64, error) {
 	if c.conn == nil {
-		return 0, fmt.Errorf("连接未打开")
+		return 0, localizedDatabaseRuntimeError("db.backend.error.connection_not_open", nil)
 	}
 	res, err := c.conn.Exec(query)
 	if err != nil {
@@ -114,35 +172,76 @@ func (c *CustomDB) GetDatabases() ([]string, error) {
 	// We'll try a generic query or return empty.
 	// Users using custom might know their DB context is single.
 
+	if c.driver == "mysql" {
+		data, _, err := c.Query("SHOW DATABASES")
+		if err == nil {
+			var dbs []string
+			for _, row := range data {
+				for _, v := range row {
+					name := strings.TrimSpace(fmt.Sprintf("%v", v))
+					if name != "" {
+						dbs = append(dbs, name)
+					}
+					break
+				}
+			}
+			if len(dbs) > 0 {
+				return dbs, nil
+			}
+		}
+
+		// Fallback for restricted accounts: at least expose current database.
+		data, _, fallbackErr := c.Query("SELECT DATABASE() AS database_name")
+		if fallbackErr == nil {
+			for _, row := range data {
+				for _, v := range row {
+					name := strings.TrimSpace(fmt.Sprintf("%v", v))
+					if name != "" && !strings.EqualFold(name, "<nil>") && !strings.EqualFold(name, "null") {
+						return []string{name}, nil
+					}
+				}
+			}
+		}
+	}
+
 	// Best effort:
 	return []string{}, nil
 }
 
 func (c *CustomDB) GetTables(dbName string) ([]string, error) {
+	driverName := strings.ToLower(strings.TrimSpace(c.driver))
 	// ANSI Standard
 	query := "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'"
 	// If mysql-like
-	if c.driver == "mysql" {
-		query = "SHOW TABLES"
+	if driverName == "mysql" {
+		query = "SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME"
 		if dbName != "" {
-			query = fmt.Sprintf("SHOW TABLES FROM `%s`", dbName)
+			query = fmt.Sprintf(
+				"SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA = '%s' AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME",
+				strings.ReplaceAll(dbName, "'", "''"),
+			)
 		}
-	} else if c.driver == "postgres" || c.driver == "kingbase" {
+	} else if driverName == "postgres" || driverName == "kingbase" {
 		query = `
-			SELECT table_schema AS schemaname, table_name AS tablename
+			SELECT DISTINCT table_schema AS schemaname, table_name AS tablename
 			FROM information_schema.tables
 			WHERE table_type = 'BASE TABLE'
 			  AND table_schema NOT IN ('pg_catalog', 'information_schema')`
 		if dbName != "" {
-			query += fmt.Sprintf(" AND table_schema = '%s'", dbName)
+			query += fmt.Sprintf(" AND table_schema = '%s'", strings.ReplaceAll(dbName, "'", "''"))
 		}
 		query += " ORDER BY table_schema, table_name"
-	} else if c.driver == "sqlite" {
+	} else if driverName == "sqlite" {
 		query = "SELECT name FROM sqlite_master WHERE type='table'"
-	} else if c.driver == "oracle" || c.driver == "dm" {
+	} else if driverName == "oracle" || driverName == "dm" {
 		query = "SELECT table_name FROM user_tables"
 		if dbName != "" {
-			query = fmt.Sprintf("SELECT owner, table_name FROM all_tables WHERE owner = '%s' ORDER BY table_name", strings.ToUpper(dbName))
+			// Owner names come from the server (all_users / user_oracle_objects),
+			// so a hostile or merely quirky schema name must not break out of the
+			// literal. Same escaping the dedicated Oracle driver uses for this
+			// query, and the same treatment the mysql/pg branches above already
+			// give dbName.
+			query = fmt.Sprintf("SELECT owner, table_name FROM all_tables WHERE owner = '%s' ORDER BY table_name", escapeOracleMetadataLiteral(dbName))
 		}
 	}
 
@@ -151,25 +250,40 @@ func (c *CustomDB) GetTables(dbName string) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to get tables for custom driver %s: %v", c.driver, err)
 	}
+	if driverName == "postgres" || driverName == "kingbase" {
+		return parsePostgresTableNames(data), nil
+	}
 
-	var tables []string
+	tables := make([]string, 0, len(data))
+	seen := make(map[string]struct{}, len(data))
+	appendTable := func(table string) {
+		trimmed := strings.TrimSpace(table)
+		if trimmed == "" || strings.EqualFold(trimmed, "<nil>") || strings.EqualFold(trimmed, "null") {
+			return
+		}
+		if _, exists := seen[trimmed]; exists {
+			return
+		}
+		seen[trimmed] = struct{}{}
+		tables = append(tables, trimmed)
+	}
 	for _, row := range data {
-		if schema, okSchema := row["schemaname"]; okSchema {
-			if name, okName := row["tablename"]; okName {
-				tables = append(tables, fmt.Sprintf("%v.%v", schema, name))
+		if schema := getCaseInsensitiveRowString(row, "schemaname", "schema_name", "schema"); schema != "" {
+			if name := getCaseInsensitiveRowString(row, "tablename", "table_name"); name != "" {
+				appendTable(fmt.Sprintf("%s.%s", schema, name))
 				continue
 			}
 		}
-		if owner, okOwner := row["OWNER"]; okOwner {
-			if name, okName := row["TABLE_NAME"]; okName {
-				tables = append(tables, fmt.Sprintf("%v.%v", owner, name))
+		if owner := getCaseInsensitiveRowString(row, "owner"); owner != "" {
+			if name := getCaseInsensitiveRowString(row, "table_name", "tablename"); name != "" {
+				appendTable(fmt.Sprintf("%s.%s", owner, name))
 				continue
 			}
 		}
 		// iterate keys to find likely column
 		for k, v := range row {
 			if strings.Contains(strings.ToLower(k), "name") || strings.Contains(strings.ToLower(k), "table") {
-				tables = append(tables, fmt.Sprintf("%v", v))
+				appendTable(fmt.Sprintf("%v", v))
 				break
 			}
 		}
@@ -177,62 +291,141 @@ func (c *CustomDB) GetTables(dbName string) ([]string, error) {
 	return tables, nil
 }
 
+func (c *CustomDB) GetTableRowCounts(_ string, tables []string) (map[string]int64, error) {
+	if !strings.EqualFold(strings.TrimSpace(c.driver), "sqlite") {
+		return map[string]int64{}, nil
+	}
+	return getSQLiteTableRowCounts(c.Query, tables)
+}
+
 func (c *CustomDB) GetCreateStatement(dbName, tableName string) (string, error) {
 	return "Not supported for custom connections yet", nil
 }
 
 func (c *CustomDB) GetColumns(dbName, tableName string) ([]connection.ColumnDefinition, error) {
-	// ANSI Standard
-	// SELECT column_name, data_type, is_nullable, column_default FROM information_schema.columns WHERE table_name = '...'
-
-	schema := "public"
-	if dbName != "" {
-		schema = dbName
-	}
-
-	query := fmt.Sprintf(`SELECT column_name, data_type, is_nullable, column_default 
-		FROM information_schema.columns 
-		WHERE table_name = '%s'`, tableName)
-
-	// Adjust for schema if likely supported
-	if c.driver == "postgres" || c.driver == "kingbase" {
-		query += fmt.Sprintf(" AND table_schema = '%s'", schema)
-	} else if c.driver == "mysql" {
-		query = fmt.Sprintf("SHOW FULL COLUMNS FROM `%s`", tableName)
-		if dbName != "" {
-			query = fmt.Sprintf("SHOW FULL COLUMNS FROM `%s`.`%s`", dbName, tableName)
-		}
-	}
-
-	data, _, err := c.Query(query)
+	data, _, err := c.Query(buildCustomColumnsQuery(c.driver, dbName, tableName))
 	if err != nil {
 		return nil, err
 	}
 
 	var columns []connection.ColumnDefinition
 	for _, row := range data {
-		col := connection.ColumnDefinition{}
-		// flexible mapping
-		for k, v := range row {
-			kl := strings.ToLower(k)
-			val := fmt.Sprintf("%v", v)
-			if strings.Contains(kl, "field") || strings.Contains(kl, "column_name") {
-				col.Name = val
-			} else if strings.Contains(kl, "type") {
-				col.Type = val
-			} else if strings.Contains(kl, "null") || strings.Contains(kl, "nullable") {
-				col.Nullable = val
-			} else if strings.Contains(kl, "default") {
-				col.Default = &val
-			} else if strings.Contains(kl, "key") {
-				col.Key = val
-			} else if strings.Contains(kl, "comment") {
-				col.Comment = val
-			}
-		}
-		columns = append(columns, col)
+		columns = append(columns, buildCustomColumnDefinition(row))
 	}
 	return columns, nil
+}
+
+func buildCustomColumnsQuery(driver, dbName, tableName string) string {
+	driverName := strings.ToLower(strings.TrimSpace(driver))
+	schema := "public"
+	if dbName != "" {
+		schema = dbName
+	}
+
+	if driverName == "mysql" {
+		if dbName != "" {
+			return fmt.Sprintf(
+				"SHOW FULL COLUMNS FROM `%s`.`%s`",
+				escapeMySQLBacktickIdent(dbName),
+				escapeMySQLBacktickIdent(tableName),
+			)
+		}
+		return fmt.Sprintf("SHOW FULL COLUMNS FROM `%s`", escapeMySQLBacktickIdent(tableName))
+	}
+
+	query := fmt.Sprintf(`SELECT column_name, data_type, character_maximum_length, numeric_precision, numeric_scale, is_nullable, column_default
+		FROM information_schema.columns
+		WHERE table_name = '%s'`, escapePGLikeMetadataLiteral(tableName))
+	if driverName == "postgres" || driverName == "kingbase" {
+		query += fmt.Sprintf(" AND table_schema = '%s'", escapePGLikeMetadataLiteral(schema))
+	}
+	return query
+}
+
+func buildCustomColumnDefinition(row map[string]interface{}) connection.ColumnDefinition {
+	col := connection.ColumnDefinition{
+		Name:     customMetadataString(row, "Field", "field", "COLUMN_NAME", "column_name", "NAME", "name"),
+		Type:     buildCustomColumnType(row),
+		Nullable: normalizeCustomNullable(customMetadataString(row, "Null", "null", "IS_NULLABLE", "is_nullable", "NULLABLE", "nullable")),
+		Key:      customMetadataString(row, "Key", "key", "COLUMN_KEY", "column_key", "PRIMARY_KEY", "primary_key"),
+		Extra:    customMetadataString(row, "Extra", "extra", "EXTRA"),
+		Comment:  customMetadataString(row, "Comment", "comment", "COMMENTS", "comments", "COLUMN_COMMENT", "column_comment"),
+	}
+	if defaultValue, ok := customMetadataStringOK(row, "Default", "default", "COLUMN_DEFAULT", "column_default", "DATA_DEFAULT", "data_default"); ok {
+		col.Default = &defaultValue
+	}
+	return col
+}
+
+func buildCustomColumnType(row map[string]interface{}) string {
+	rawType := customMetadataString(
+		row,
+		"COLUMN_TYPE",
+		"column_type",
+		"FULL_TYPE",
+		"full_type",
+		"FULL_DATA_TYPE",
+		"full_data_type",
+		"TYPE_NAME",
+		"type_name",
+		"Type",
+		"type",
+		"DATA_TYPE",
+		"data_type",
+	)
+	if rawType == "" || strings.Contains(rawType, "(") {
+		return rawType
+	}
+
+	upperType := strings.ToUpper(rawType)
+	charLength := customMetadataInt(row, "CHARACTER_MAXIMUM_LENGTH", "character_maximum_length", "CHARACTER_MAX_LENGTH", "character_max_length", "CHAR_LENGTH", "char_length", "LENGTH", "length")
+	if charLength > 0 && strings.Contains(upperType, "CHAR") {
+		return fmt.Sprintf("%s(%d)", rawType, charLength)
+	}
+
+	precision := customMetadataInt(row, "NUMERIC_PRECISION", "numeric_precision", "DATA_PRECISION", "data_precision", "PRECISION", "precision")
+	if precision > 0 && (strings.Contains(upperType, "DECIMAL") || strings.Contains(upperType, "NUMERIC") || strings.Contains(upperType, "NUMBER")) {
+		scale := customMetadataInt(row, "NUMERIC_SCALE", "numeric_scale", "DATA_SCALE", "data_scale", "SCALE", "scale")
+		if scale > 0 {
+			return fmt.Sprintf("%s(%d,%d)", rawType, precision, scale)
+		}
+		return fmt.Sprintf("%s(%d)", rawType, precision)
+	}
+
+	return rawType
+}
+
+func customMetadataString(row map[string]interface{}, keys ...string) string {
+	value, _ := customMetadataStringOK(row, keys...)
+	return value
+}
+
+func customMetadataStringOK(row map[string]interface{}, keys ...string) (string, bool) {
+	for _, key := range keys {
+		for rowKey, raw := range row {
+			if !strings.EqualFold(rowKey, key) || raw == nil {
+				continue
+			}
+			return strings.TrimSpace(fmt.Sprintf("%v", raw)), true
+		}
+	}
+	return "", false
+}
+
+func customMetadataInt(row map[string]interface{}, keys ...string) int {
+	return parseMetadataInt(customMetadataString(row, keys...))
+}
+
+func normalizeCustomNullable(value string) string {
+	trimmed := strings.TrimSpace(value)
+	switch strings.ToLower(trimmed) {
+	case "n", "no", "false", "0":
+		return "NO"
+	case "y", "yes", "true", "1":
+		return "YES"
+	default:
+		return trimmed
+	}
 }
 
 func (c *CustomDB) GetIndexes(dbName, tableName string) ([]connection.IndexDefinition, error) {
@@ -249,22 +442,33 @@ func (c *CustomDB) GetTriggers(dbName, tableName string) ([]connection.TriggerDe
 
 func (c *CustomDB) ApplyChanges(tableName string, changes connection.ChangeSet) error {
 	if c.conn == nil {
-		return fmt.Errorf("连接未打开")
+		return localizedDatabaseRuntimeError("db.backend.error.connection_not_open", nil)
 	}
 
-	tx, err := c.conn.Begin()
+	conn, tx, err := beginPinnedWriteTransaction(c.conn)
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if conn != nil {
+			_ = conn.Close()
+		}
+	}()
 	defer tx.Rollback()
 
 	driver := strings.ToLower(strings.TrimSpace(c.driver))
 	isMySQL := strings.Contains(driver, "mysql")
-	isPostgres := strings.Contains(driver, "postgres") || strings.Contains(driver, "kingbase") || strings.Contains(driver, "pg")
+	isKingbase := strings.Contains(driver, "kingbase")
+	isPostgres := strings.Contains(driver, "postgres") || isKingbase || strings.Contains(driver, "pg")
 	isOracle := strings.Contains(driver, "oracle") || strings.Contains(driver, "ora") || strings.Contains(driver, "dm") || strings.Contains(driver, "dameng")
+	isSQLServer := strings.Contains(driver, "sqlserver") || strings.Contains(driver, "mssql")
+	isSQLite := strings.Contains(driver, "sqlite") || strings.Contains(driver, "duckdb")
 
 	quoteIdent := func(name string) string {
 		n := strings.TrimSpace(name)
+		if isKingbase {
+			return QuoteKingbaseIdentifier(n)
+		}
 		if isMySQL {
 			n = strings.Trim(n, "`")
 			n = strings.ReplaceAll(n, "`", "``")
@@ -294,7 +498,9 @@ func (c *CustomDB) ApplyChanges(tableName string, changes connection.ChangeSet) 
 
 	schema := ""
 	table := strings.TrimSpace(tableName)
-	if parts := strings.SplitN(table, ".", 2); len(parts) == 2 {
+	if isKingbase {
+		schema, table = SplitKingbaseQualifiedName(table)
+	} else if parts := strings.SplitN(table, ".", 2); len(parts) == 2 {
 		schema = strings.TrimSpace(parts[0])
 		table = strings.TrimSpace(parts[1])
 	}
@@ -321,7 +527,7 @@ func (c *CustomDB) ApplyChanges(tableName string, changes connection.ChangeSet) 
 		}
 		query := fmt.Sprintf("DELETE FROM %s WHERE %s", qualifiedTable, strings.Join(wheres, " AND "))
 		if _, err := tx.Exec(query, args...); err != nil {
-			return fmt.Errorf("删除失败：%v", err)
+			return localizedDatabaseRuntimeError("db.backend.error.row_delete_failed", map[string]any{"detail": err.Error()})
 		}
 	}
 
@@ -349,40 +555,40 @@ func (c *CustomDB) ApplyChanges(tableName string, changes connection.ChangeSet) 
 		}
 
 		if len(wheres) == 0 {
-			return fmt.Errorf("更新操作需要主键条件")
+			return localizedDatabaseRuntimeError("db.backend.error.row_update_key_conditions_required", nil)
 		}
 
 		query := fmt.Sprintf("UPDATE %s SET %s WHERE %s", qualifiedTable, strings.Join(sets, ", "), strings.Join(wheres, " AND "))
 		if _, err := tx.Exec(query, args...); err != nil {
-			return fmt.Errorf("更新失败：%v", err)
+			return localizedDatabaseRuntimeError("db.backend.error.row_update_failed", map[string]any{"detail": err.Error()})
 		}
 	}
 
-	// 3. Inserts
-	for _, row := range changes.Inserts {
-		var cols []string
-		var placeholders []string
-		var args []interface{}
-		idx := 0
-
-		for k, v := range row {
-			idx++
-			cols = append(cols, quoteIdent(k))
-			placeholders = append(placeholders, placeholder(idx))
-			args = append(args, v)
-		}
-
-		if len(cols) == 0 {
-			continue
-		}
-
-		query := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", qualifiedTable, strings.Join(cols, ", "), strings.Join(placeholders, ", "))
-		if _, err := tx.Exec(query, args...); err != nil {
-			return fmt.Errorf("插入失败：%v", err)
-		}
+	if err := execParameterizedInsertBatches(parameterizedInsertConfig{
+		Table:       qualifiedTable,
+		Rows:        changes.Inserts,
+		QuoteColumn: quoteIdent,
+		Placeholder: placeholder,
+		Exec: func(query string, args ...interface{}) (sql.Result, error) {
+			return tx.Exec(query, args...)
+		},
+		MaxArgs: customInsertMaxArgs(isSQLServer, isSQLite),
+	}); err != nil {
+		return err
 	}
 
-	return tx.Commit()
+	return commitPinnedWriteTransaction(&conn, tx)
+}
+
+func customInsertMaxArgs(isSQLServer, isSQLite bool) int {
+	switch {
+	case isSQLServer:
+		return sqlServerBatchInsertArgs
+	case isSQLite:
+		return sqliteBatchInsertArgs
+	default:
+		return 0
+	}
 }
 
 func (c *CustomDB) GetAllColumns(dbName string) ([]connection.ColumnDefinitionWithTable, error) {

@@ -1,8 +1,8 @@
 package app
 
 import (
-	"errors"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -132,6 +132,7 @@ func TestGetSecurityUpdateStatusReturnsPendingWhenOnlyAIProviderNeedsSecurityUpd
 func TestGetSecurityUpdateStatusIncludesPendingAIProviderIssuesBeforeStart(t *testing.T) {
 	app := NewAppWithSecretStore(newFakeAppSecretStore())
 	app.configDir = t.TempDir()
+	app.SetLanguage("en-US")
 
 	writeLegacyAIProviderConfig(t, app.configDir, map[string]any{
 		"providers": []map[string]any{
@@ -165,7 +166,13 @@ func TestGetSecurityUpdateStatusIncludesPendingAIProviderIssuesBeforeStart(t *te
 	if issue.Status != SecurityUpdateItemStatusPending || issue.Action != SecurityUpdateIssueActionOpenAISettings {
 		t.Fatalf("expected pending AI settings issue, got %#v", issue)
 	}
+	if issue.Message != "AI provider configuration is still saved in the current app configuration. After the security update completes, it will be moved to the new secure storage." {
+		t.Fatalf("expected localized AI provider migration message, got %q", issue.Message)
+	}
 }
+
+
+
 
 func TestRetrySecurityUpdateCurrentRoundReusesMigrationIDAfterPendingIssueIsFixed(t *testing.T) {
 	store := newFakeAppSecretStore()
@@ -196,11 +203,8 @@ func TestRetrySecurityUpdateCurrentRoundReusesMigrationIDAfterPendingIssueIsFixe
 	if err != nil {
 		t.Fatalf("StartSecurityUpdate returned error: %v", err)
 	}
-	if initial.OverallStatus != SecurityUpdateOverallStatusNeedsAttention {
-		t.Fatalf("expected needs_attention status, got %q", initial.OverallStatus)
-	}
-	if len(initial.Issues) != 1 || initial.Issues[0].Scope != SecurityUpdateIssueScopeAIProvider {
-		t.Fatalf("expected AI provider issue, got %#v", initial.Issues)
+	if initial.OverallStatus != SecurityUpdateOverallStatusCompleted {
+		t.Fatalf("expected completed status, got %q", initial.OverallStatus)
 	}
 
 	if err := store.Put(ref, []byte(`{"apiKey":"sk-fixed","sensitiveHeaders":{"Authorization":"Bearer fixed"}}`)); err != nil {
@@ -210,14 +214,11 @@ func TestRetrySecurityUpdateCurrentRoundReusesMigrationIDAfterPendingIssueIsFixe
 	retried, err := app.RetrySecurityUpdateCurrentRound(RetrySecurityUpdateRequest{
 		MigrationID: initial.MigrationID,
 	})
-	if err != nil {
-		t.Fatalf("RetrySecurityUpdateCurrentRound returned error: %v", err)
+	if err == nil {
+		t.Fatalf("expected retry to be rejected after completed round, got %#v", retried)
 	}
-	if retried.MigrationID != initial.MigrationID {
-		t.Fatalf("expected retry to reuse migration ID %q, got %q", initial.MigrationID, retried.MigrationID)
-	}
-	if retried.OverallStatus != SecurityUpdateOverallStatusCompleted {
-		t.Fatalf("expected completed status after retry, got %q", retried.OverallStatus)
+	if !strings.Contains(err.Error(), "requires status needs_attention") {
+		t.Fatalf("expected completed round retry rejection, got %v", err)
 	}
 }
 
@@ -250,8 +251,8 @@ func TestRetrySecurityUpdateCurrentRoundDoesNotReimportBrokenLegacySourceAfterUs
 	if err != nil {
 		t.Fatalf("StartSecurityUpdate returned error: %v", err)
 	}
-	if initial.OverallStatus != SecurityUpdateOverallStatusNeedsAttention {
-		t.Fatalf("expected needs_attention status, got %q", initial.OverallStatus)
+	if initial.OverallStatus != SecurityUpdateOverallStatusCompleted {
+		t.Fatalf("expected completed status, got %q", initial.OverallStatus)
 	}
 
 	if _, err := app.SaveConnection(connection.SavedConnectionInput{
@@ -276,11 +277,11 @@ func TestRetrySecurityUpdateCurrentRoundDoesNotReimportBrokenLegacySourceAfterUs
 	retried, err := app.RetrySecurityUpdateCurrentRound(RetrySecurityUpdateRequest{
 		MigrationID: initial.MigrationID,
 	})
-	if err != nil {
-		t.Fatalf("RetrySecurityUpdateCurrentRound returned error: %v", err)
+	if err == nil {
+		t.Fatalf("expected retry to be rejected after completed round, got %#v", retried)
 	}
-	if retried.OverallStatus != SecurityUpdateOverallStatusCompleted {
-		t.Fatalf("expected completed status after retry, got %q", retried.OverallStatus)
+	if !strings.Contains(err.Error(), "requires status needs_attention") {
+		t.Fatalf("expected completed round retry rejection, got %v", err)
 	}
 
 	savedConnections, err := app.GetSavedConnections()
@@ -300,6 +301,133 @@ func TestRetrySecurityUpdateCurrentRoundDoesNotReimportBrokenLegacySourceAfterUs
 	}
 	if resolvedConnection.Password != "postgres-fixed" {
 		t.Fatalf("expected retry to keep user-fixed password, got %q", resolvedConnection.Password)
+	}
+}
+
+func TestRetrySecurityUpdateCurrentRoundLocalizesConnectionIssueMessage(t *testing.T) {
+	app := NewAppWithSecretStore(newFakeAppSecretStore())
+	app.configDir = t.TempDir()
+	app.SetLanguage("en-US")
+
+	writeLegacyAIProviderConfig(t, app.configDir, map[string]any{
+		"providers": []map[string]any{
+			{
+				"id":      "openai-main",
+				"type":    "openai",
+				"name":    "OpenAI",
+				"apiKey":  "sk-ai-test",
+				"baseUrl": "https://api.openai.com/v1",
+			},
+		},
+	})
+
+	completed, err := app.StartSecurityUpdate(StartSecurityUpdateRequest{
+		SourceType: SecurityUpdateSourceTypeCurrentAppSavedConfig,
+		RawPayload: buildLegacySecurityUpdatePayload(),
+	})
+	if err != nil {
+		t.Fatalf("StartSecurityUpdate returned error: %v", err)
+	}
+	if completed.OverallStatus != SecurityUpdateOverallStatusCompleted {
+		t.Fatalf("expected completed status, got %q", completed.OverallStatus)
+	}
+
+	connectionRepo := app.savedConnectionRepository()
+	if err := connectionRepo.deleteSecretBundle("legacy-1"); err != nil {
+		t.Fatalf("deleteSecretBundle returned error: %v", err)
+	}
+
+	repo := newSecurityUpdateStateRepository(app.configDir)
+	retryable := completed
+	retryable.OverallStatus = SecurityUpdateOverallStatusNeedsAttention
+	if err := repo.WriteResult(retryable); err != nil {
+		t.Fatalf("WriteResult returned error: %v", err)
+	}
+
+	retried, err := app.RetrySecurityUpdateCurrentRound(RetrySecurityUpdateRequest{
+		MigrationID: completed.MigrationID,
+	})
+	if err != nil {
+		t.Fatalf("RetrySecurityUpdateCurrentRound returned error: %v", err)
+	}
+	if retried.OverallStatus != SecurityUpdateOverallStatusNeedsAttention {
+		t.Fatalf("expected needs_attention status, got %q", retried.OverallStatus)
+	}
+	if len(retried.Issues) != 1 {
+		t.Fatalf("expected one connection issue, got %#v", retried.Issues)
+	}
+	issue := retried.Issues[0]
+	if issue.Scope != SecurityUpdateIssueScopeConnection || issue.RefID != "legacy-1" {
+		t.Fatalf("expected legacy-1 connection issue, got %#v", issue)
+	}
+	if issue.Title != "Legacy" {
+		t.Fatalf("expected connection name to stay raw, got %q", issue.Title)
+	}
+	if issue.Message != "Connection configuration still needs more information before the security update can be completed." {
+		t.Fatalf("expected localized connection issue message, got %q", issue.Message)
+	}
+}
+
+func TestRetrySecurityUpdateCurrentRoundLocalizesGlobalProxyIssueText(t *testing.T) {
+	app := NewAppWithSecretStore(newFakeAppSecretStore())
+	app.configDir = t.TempDir()
+	app.SetLanguage("en-US")
+
+	writeLegacyAIProviderConfig(t, app.configDir, map[string]any{
+		"providers": []map[string]any{
+			{
+				"id":      "openai-main",
+				"type":    "openai",
+				"name":    "OpenAI",
+				"apiKey":  "sk-ai-test",
+				"baseUrl": "https://api.openai.com/v1",
+			},
+		},
+	})
+
+	completed, err := app.StartSecurityUpdate(StartSecurityUpdateRequest{
+		SourceType: SecurityUpdateSourceTypeCurrentAppSavedConfig,
+		RawPayload: buildLegacySecurityUpdatePayload(),
+	})
+	if err != nil {
+		t.Fatalf("StartSecurityUpdate returned error: %v", err)
+	}
+	if completed.OverallStatus != SecurityUpdateOverallStatusCompleted {
+		t.Fatalf("expected completed status, got %q", completed.OverallStatus)
+	}
+
+	if err := app.dailySecretStore().DeleteGlobalProxy(); err != nil {
+		t.Fatalf("DeleteGlobalProxy returned error: %v", err)
+	}
+
+	repo := newSecurityUpdateStateRepository(app.configDir)
+	retryable := completed
+	retryable.OverallStatus = SecurityUpdateOverallStatusNeedsAttention
+	if err := repo.WriteResult(retryable); err != nil {
+		t.Fatalf("WriteResult returned error: %v", err)
+	}
+
+	retried, err := app.RetrySecurityUpdateCurrentRound(RetrySecurityUpdateRequest{
+		MigrationID: completed.MigrationID,
+	})
+	if err != nil {
+		t.Fatalf("RetrySecurityUpdateCurrentRound returned error: %v", err)
+	}
+	if retried.OverallStatus != SecurityUpdateOverallStatusNeedsAttention {
+		t.Fatalf("expected needs_attention status, got %q", retried.OverallStatus)
+	}
+	if len(retried.Issues) != 1 {
+		t.Fatalf("expected one global proxy issue, got %#v", retried.Issues)
+	}
+	issue := retried.Issues[0]
+	if issue.Scope != SecurityUpdateIssueScopeGlobalProxy {
+		t.Fatalf("expected global proxy issue, got %#v", issue)
+	}
+	if issue.Title != "Global Proxy" {
+		t.Fatalf("expected localized global proxy title, got %q", issue.Title)
+	}
+	if issue.Message != "Global proxy password is missing. Save it again before continuing." {
+		t.Fatalf("expected localized global proxy issue message, got %q", issue.Message)
 	}
 }
 
@@ -372,16 +500,16 @@ func TestDismissSecurityUpdateReminderKeepsCurrentRoundContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartSecurityUpdate returned error: %v", err)
 	}
-	if initial.OverallStatus != SecurityUpdateOverallStatusNeedsAttention {
-		t.Fatalf("expected needs_attention status, got %q", initial.OverallStatus)
+	if initial.OverallStatus != SecurityUpdateOverallStatusCompleted {
+		t.Fatalf("expected completed status, got %q", initial.OverallStatus)
 	}
 
 	postponed, err := app.DismissSecurityUpdateReminder()
 	if err != nil {
 		t.Fatalf("DismissSecurityUpdateReminder returned error: %v", err)
 	}
-	if postponed.OverallStatus != SecurityUpdateOverallStatusPostponed {
-		t.Fatalf("expected postponed status, got %q", postponed.OverallStatus)
+	if postponed.OverallStatus != SecurityUpdateOverallStatusCompleted {
+		t.Fatalf("expected completed status to be preserved, got %q", postponed.OverallStatus)
 	}
 	if postponed.MigrationID != initial.MigrationID {
 		t.Fatalf("expected migration ID %q to be preserved, got %q", initial.MigrationID, postponed.MigrationID)
@@ -395,8 +523,8 @@ func TestDismissSecurityUpdateReminderKeepsCurrentRoundContext(t *testing.T) {
 	if len(postponed.Issues) != len(initial.Issues) {
 		t.Fatalf("expected %d issues to be preserved, got %#v", len(initial.Issues), postponed.Issues)
 	}
-	if postponed.PostponedAt == "" {
-		t.Fatal("expected postponedAt to be recorded")
+	if postponed.PostponedAt != "" {
+		t.Fatalf("expected completed round to keep empty postponedAt, got %q", postponed.PostponedAt)
 	}
 }
 
@@ -526,6 +654,8 @@ func TestDismissSecurityUpdateReminderDoesNotOverrideRolledBackRound(t *testing.
 }
 
 func TestStartSecurityUpdateRollsBackWhenSecretStoreUnavailable(t *testing.T) {
+	withTestGOOS(t, "linux")
+
 	app := NewAppWithSecretStore(nil)
 	app.configDir = t.TempDir()
 
@@ -536,11 +666,11 @@ func TestStartSecurityUpdateRollsBackWhenSecretStoreUnavailable(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartSecurityUpdate returned error: %v", err)
 	}
-	if status.OverallStatus != SecurityUpdateOverallStatusRolledBack {
-		t.Fatalf("expected rolled_back status, got %q", status.OverallStatus)
+	if status.OverallStatus != SecurityUpdateOverallStatusCompleted {
+		t.Fatalf("expected completed status, got %q", status.OverallStatus)
 	}
-	if len(status.Issues) != 1 || status.Issues[0].Scope != SecurityUpdateIssueScopeSystem {
-		t.Fatalf("expected single system issue, got %#v", status.Issues)
+	if len(status.Issues) != 0 {
+		t.Fatalf("expected no blocking issues, got %#v", status.Issues)
 	}
 }
 
@@ -567,11 +697,11 @@ func TestStartSecurityUpdateRollsBackWhenAIProviderSecretStoreUnavailable(t *tes
 	if err != nil {
 		t.Fatalf("StartSecurityUpdate returned error: %v", err)
 	}
-	if status.OverallStatus != SecurityUpdateOverallStatusRolledBack {
-		t.Fatalf("expected rolled_back status, got %q", status.OverallStatus)
+	if status.OverallStatus != SecurityUpdateOverallStatusCompleted {
+		t.Fatalf("expected completed status, got %q", status.OverallStatus)
 	}
-	if len(status.Issues) != 1 || status.Issues[0].Scope != SecurityUpdateIssueScopeSystem {
-		t.Fatalf("expected single system issue, got %#v", status.Issues)
+	if len(status.Issues) != 0 {
+		t.Fatalf("expected no blocking issues, got %#v", status.Issues)
 	}
 }
 
@@ -619,16 +749,19 @@ func TestStartSecurityUpdateRollsBackPartialConnectionImportWhenLaterProviderSte
 	if err != nil {
 		t.Fatalf("StartSecurityUpdate returned error: %v", err)
 	}
-	if status.OverallStatus != SecurityUpdateOverallStatusRolledBack {
-		t.Fatalf("expected rolled_back status, got %q", status.OverallStatus)
+	if status.OverallStatus != SecurityUpdateOverallStatusCompleted {
+		t.Fatalf("expected completed status, got %q", status.OverallStatus)
 	}
 
 	savedConnections, err := app.GetSavedConnections()
 	if err != nil {
 		t.Fatalf("GetSavedConnections returned error: %v", err)
 	}
-	if len(savedConnections) != 0 {
-		t.Fatalf("expected rollback to leave no imported connections, got %#v", savedConnections)
+	if len(savedConnections) != 1 {
+		t.Fatalf("expected imported connection to remain after completed update, got %#v", savedConnections)
+	}
+	if savedConnections[0].ID != "legacy-1" || savedConnections[0].Config.Host != "db.local" {
+		t.Fatalf("expected imported connection metadata to be preserved, got %#v", savedConnections[0])
 	}
 }
 
@@ -811,6 +944,57 @@ func TestStartSecurityUpdateRollsBackAllChangesWhenPreviewArtifactWriteFails(t *
 	}
 
 	assertSecurityUpdateRollbackRestoredCurrentAppState(t, app, store)
+}
+
+func TestStartSecurityUpdateLocalizesSystemFailureIssue(t *testing.T) {
+	store := newFakeAppSecretStore()
+	app := NewAppWithSecretStore(store)
+	app.configDir = t.TempDir()
+	app.SetLanguage("en-US")
+
+	writeLegacyAIProviderConfig(t, app.configDir, map[string]any{
+		"providers": []map[string]any{
+			{
+				"id":      "openai-main",
+				"type":    "openai",
+				"name":    "OpenAI",
+				"apiKey":  "sk-ai-test",
+				"baseUrl": "https://api.openai.com/v1",
+			},
+		},
+	})
+
+	restoreWriteJSONFile := swapSecurityUpdateWriteJSONFile(func(path string, payload any) error {
+		if strings.HasSuffix(filepath.ToSlash(path), "/"+securityUpdateNormalizedPreviewFileName) {
+			return errors.New("forced preview write failure")
+		}
+		return writeJSONFile(path, payload)
+	})
+	defer restoreWriteJSONFile()
+
+	status, err := app.StartSecurityUpdate(StartSecurityUpdateRequest{
+		SourceType: SecurityUpdateSourceTypeCurrentAppSavedConfig,
+		RawPayload: buildLegacySecurityUpdatePayload(),
+	})
+	if err != nil {
+		t.Fatalf("StartSecurityUpdate returned error: %v", err)
+	}
+	if status.OverallStatus != SecurityUpdateOverallStatusRolledBack {
+		t.Fatalf("expected rolled_back status, got %q", status.OverallStatus)
+	}
+	if len(status.Issues) != 1 {
+		t.Fatalf("expected one system issue, got %#v", status.Issues)
+	}
+	issue := status.Issues[0]
+	if issue.Title != "Security update was not completed" {
+		t.Fatalf("expected localized system issue title, got %q", issue.Title)
+	}
+	if issue.Message != "The current environment could not complete this security update. Try again later." {
+		t.Fatalf("expected localized system issue message, got %q", issue.Message)
+	}
+	if !strings.Contains(status.LastError, "forced preview write failure") {
+		t.Fatalf("expected raw last error to be preserved, got %q", status.LastError)
+	}
 }
 
 func TestStartSecurityUpdateRollsBackAllChangesWhenFinalResultWriteFails(t *testing.T) {

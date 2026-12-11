@@ -2,34 +2,44 @@ package aiservice
 
 import (
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"GoNavi-Wails/internal/ai"
-	"GoNavi-Wails/internal/logger"
+	"GoNavi-Wails/internal/dailysecret"
 	"GoNavi-Wails/internal/secretstore"
+	"GoNavi-Wails/shared/i18n"
 )
 
 const (
-	aiConfigSchemaVersion = 2
+	aiConfigSchemaVersion = 6
 	aiConfigFileName      = "ai_config.json"
 )
 
 type aiConfig struct {
-	SchemaVersion  int                 `json:"schemaVersion,omitempty"`
-	Providers      []ai.ProviderConfig `json:"providers"`
-	ActiveProvider string              `json:"activeProvider"`
-	SafetyLevel    string              `json:"safetyLevel"`
-	ContextLevel   string              `json:"contextLevel"`
+	SchemaVersion      int                      `json:"schemaVersion,omitempty"`
+	Providers          []ai.ProviderConfig      `json:"providers"`
+	ActiveProvider     string                   `json:"activeProvider"`
+	SafetyLevel        string                   `json:"safetyLevel"`
+	ContextLevel       string                   `json:"contextLevel"`
+	UserPromptSettings ai.UserPromptSettings    `json:"userPromptSettings,omitempty"`
+	MCPServers         []ai.MCPServerConfig     `json:"mcpServers,omitempty"`
+	MCPHTTPServer      ai.MCPHTTPServerConfig   `json:"mcpHTTPServer"`
+	Skills             []ai.SkillConfig         `json:"skills,omitempty"`
+	ResultMasking      ai.ResultMaskingSettings `json:"resultMasking,omitempty"`
 }
 
 type ProviderConfigStoreSnapshot struct {
-	Providers      []ai.ProviderConfig
-	ActiveProvider string
-	SafetyLevel    ai.SQLPermissionLevel
-	ContextLevel   ai.ContextLevel
+	Providers          []ai.ProviderConfig
+	ActiveProvider     string
+	SafetyLevel        ai.SQLPermissionLevel
+	ContextLevel       ai.ContextLevel
+	UserPromptSettings ai.UserPromptSettings
+	MCPServers         []ai.MCPServerConfig
+	MCPHTTPServer      ai.MCPHTTPServerConfig
+	Skills             []ai.SkillConfig
+	ResultMasking      ai.ResultMaskingSettings
 }
 
 type ProviderConfigStoreInspection struct {
@@ -38,11 +48,17 @@ type ProviderConfigStoreInspection struct {
 }
 
 type ProviderConfigStore struct {
-	configDir   string
-	secretStore secretstore.SecretStore
+	configDir    string
+	secretStore  secretstore.SecretStore
+	dailySecrets *dailysecret.Store
+	localizer    *i18n.Localizer
 }
 
 func NewProviderConfigStore(configDir string, store secretstore.SecretStore) *ProviderConfigStore {
+	return NewProviderConfigStoreWithLanguage(configDir, store, i18n.LanguageEnUS)
+}
+
+func NewProviderConfigStoreWithLanguage(configDir string, store secretstore.SecretStore, language i18n.Language) *ProviderConfigStore {
 	if strings.TrimSpace(configDir) == "" {
 		configDir = resolveConfigDir()
 	}
@@ -50,8 +66,10 @@ func NewProviderConfigStore(configDir string, store secretstore.SecretStore) *Pr
 		store = secretstore.NewUnavailableStore("secret store unavailable")
 	}
 	return &ProviderConfigStore{
-		configDir:   configDir,
-		secretStore: store,
+		configDir:    configDir,
+		secretStore:  store,
+		dailySecrets: dailysecret.NewStore(configDir),
+		localizer:    newServiceLocalizerForLanguage(language),
 	}
 }
 
@@ -63,6 +81,10 @@ func (s *ProviderConfigStore) configPath() string {
 	return filepath.Join(s.configDir, aiConfigFileName)
 }
 
+func (s *ProviderConfigStore) storeError(key string, params map[string]any, cause error) error {
+	return serviceErrorFromLocalizer(s.localizer, key, params, cause)
+}
+
 func (s *ProviderConfigStore) Load() (ProviderConfigStoreSnapshot, error) {
 	cfg, snapshot, err := s.readStoredSnapshot()
 	if err != nil {
@@ -70,11 +92,19 @@ func (s *ProviderConfigStore) Load() (ProviderConfigStoreSnapshot, error) {
 	}
 
 	shouldRewrite := cfg.SchemaVersion != aiConfigSchemaVersion
+	for _, providerConfig := range cfg.Providers {
+		if providerHasRemovedEditorFields(providerConfig) {
+			shouldRewrite = true
+			break
+		}
+	}
 	providers := make([]ai.ProviderConfig, 0, len(snapshot.Providers))
 	for _, providerConfig := range snapshot.Providers {
 		runtimeConfig, rewritten, loadErr := s.loadStoredProviderConfig(providerConfig)
 		if loadErr != nil {
-			return snapshot, fmt.Errorf("加载 AI Provider secret 失败(provider=%s): %w", providerConfig.ID, loadErr)
+			return snapshot, s.storeError("ai_service.backend.error.provider_secret_load_failed", map[string]any{
+				"provider": providerConfig.ID,
+			}, loadErr)
 		}
 		if rewritten {
 			shouldRewrite = true
@@ -86,9 +116,15 @@ func (s *ProviderConfigStore) Load() (ProviderConfigStoreSnapshot, error) {
 	}
 	snapshot.Providers = providers
 
+	mcpHTTPServer, err := s.loadMCPHTTPServerConfig(snapshot.MCPHTTPServer)
+	if err != nil {
+		return snapshot, s.storeError("ai_service.backend.error.config_read_failed", nil, err)
+	}
+	snapshot.MCPHTTPServer = mcpHTTPServer
+
 	if shouldRewrite {
 		if err := s.Save(snapshot); err != nil {
-			return snapshot, fmt.Errorf("重写 AI 配置失败: %w", err)
+			return snapshot, s.storeError("ai_service.backend.error.config_rewrite_failed", nil, err)
 		}
 	}
 
@@ -96,24 +132,7 @@ func (s *ProviderConfigStore) Load() (ProviderConfigStoreSnapshot, error) {
 }
 
 func (s *ProviderConfigStore) LoadRuntime() (ProviderConfigStoreSnapshot, error) {
-	_, snapshot, err := s.readStoredSnapshot()
-	if err != nil {
-		return snapshot, err
-	}
-
-	providers := make([]ai.ProviderConfig, 0, len(snapshot.Providers))
-	for _, providerConfig := range snapshot.Providers {
-		runtimeConfig, loadErr := s.loadRuntimeProviderConfig(providerConfig)
-		if loadErr != nil {
-			logger.Error(loadErr, "加载 AI Provider secret 失败，provider=%s", providerConfig.ID)
-		}
-		providers = append(providers, runtimeConfig)
-	}
-	if providers == nil {
-		providers = []ai.ProviderConfig{}
-	}
-	snapshot.Providers = providers
-	return snapshot, nil
+	return s.Load()
 }
 
 func (s *ProviderConfigStore) Inspect() (ProviderConfigStoreInspection, error) {
@@ -138,38 +157,58 @@ func (s *ProviderConfigStore) Inspect() (ProviderConfigStoreInspection, error) {
 func (s *ProviderConfigStore) Save(snapshot ProviderConfigStoreSnapshot) error {
 	providers := make([]ai.ProviderConfig, 0, len(snapshot.Providers))
 	for _, providerConfig := range snapshot.Providers {
-		runtimeConfig := normalizeProviderConfig(providerConfig)
+		runtimeConfig := clearRemovedProviderEditorFields(normalizeProviderConfig(clearRemovedProviderEditorFields(providerConfig)))
+		if isBuiltinAIProviderConfig(runtimeConfig) {
+			runtimeConfig.HasSecret, runtimeConfig.SecretRef, runtimeConfig.APIKey, runtimeConfig.Headers = false, "", "", nil
+			providers = append(providers, runtimeConfig)
+			continue
+		}
 		meta, bundle := splitProviderSecrets(runtimeConfig)
 		if bundle.hasAny() {
-			storedMeta, err := persistProviderSecretBundle(s.secretStore, meta, bundle)
+			storedMeta, err := persistProviderSecretBundleWithLocalizer(s.dailySecrets, meta, bundle, s.localizer)
 			if err != nil {
-				return fmt.Errorf("保存 Provider secret 失败: %w", err)
+				return s.storeError("ai_service.backend.error.provider_secret_save_failed", nil, err)
 			}
 			meta = storedMeta
+		} else if meta.HasSecret {
+			resolved, _, err := s.loadStoredProviderConfig(meta)
+			if err != nil {
+				return s.storeError("ai_service.backend.error.provider_secret_save_failed", nil, err)
+			}
+			meta = providerMetadataView(resolved)
 		}
-		providers = append(providers, providerMetadataView(meta))
+		providers = append(providers, clearRemovedProviderEditorFields(providerMetadataView(meta)))
 	}
 	if providers == nil {
 		providers = []ai.ProviderConfig{}
 	}
+	mcpHTTPServer := normalizeMCPHTTPServerConfig(snapshot.MCPHTTPServer)
+	if err := s.persistMCPHTTPServerToken(mcpHTTPServer.Token); err != nil {
+		return s.storeError("ai_service.backend.error.config_write_failed", nil, err)
+	}
 
 	cfg := aiConfig{
-		SchemaVersion:  aiConfigSchemaVersion,
-		Providers:      providers,
-		ActiveProvider: snapshot.ActiveProvider,
-		SafetyLevel:    string(snapshot.SafetyLevel),
-		ContextLevel:   string(snapshot.ContextLevel),
+		SchemaVersion:      aiConfigSchemaVersion,
+		Providers:          providers,
+		ActiveProvider:     snapshot.ActiveProvider,
+		SafetyLevel:        string(snapshot.SafetyLevel),
+		ContextLevel:       string(snapshot.ContextLevel),
+		UserPromptSettings: snapshot.UserPromptSettings,
+		MCPServers:         snapshot.MCPServers,
+		MCPHTTPServer:      mcpHTTPServer,
+		Skills:             snapshot.Skills,
+		ResultMasking:      ai.NormalizeResultMaskingSettings(snapshot.ResultMasking),
 	}
 
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
-		return fmt.Errorf("序列化 AI 配置失败: %w", err)
+		return s.storeError("ai_service.backend.error.config_serialize_failed", nil, err)
 	}
 	if err := os.MkdirAll(s.configDir, 0o755); err != nil {
-		return fmt.Errorf("创建配置目录失败: %w", err)
+		return s.storeError("ai_service.backend.error.config_dir_create_failed", nil, err)
 	}
 	if err := os.WriteFile(s.configPath(), data, 0o644); err != nil {
-		return fmt.Errorf("写入 AI 配置失败: %w", err)
+		return s.storeError("ai_service.backend.error.config_write_failed", nil, err)
 	}
 	return nil
 }
@@ -179,6 +218,8 @@ func (s *ProviderConfigStore) readStoredSnapshot() (aiConfig, ProviderConfigStor
 		Providers:    []ai.ProviderConfig{},
 		SafetyLevel:  ai.PermissionReadOnly,
 		ContextLevel: ai.ContextSchemaOnly,
+		MCPServers:   []ai.MCPServerConfig{},
+		Skills:       []ai.SkillConfig{},
 	}
 
 	data, err := os.ReadFile(s.configPath())
@@ -186,12 +227,12 @@ func (s *ProviderConfigStore) readStoredSnapshot() (aiConfig, ProviderConfigStor
 		if os.IsNotExist(err) {
 			return aiConfig{}, snapshot, nil
 		}
-		return aiConfig{}, snapshot, fmt.Errorf("读取 AI 配置失败: %w", err)
+		return aiConfig{}, snapshot, s.storeError("ai_service.backend.error.config_read_failed", nil, err)
 	}
 
 	var cfg aiConfig
 	if err := json.Unmarshal(data, &cfg); err != nil {
-		return aiConfig{}, snapshot, fmt.Errorf("加载 AI 配置失败: %w", err)
+		return aiConfig{}, snapshot, s.storeError("ai_service.backend.error.config_load_failed", nil, err)
 	}
 
 	snapshot.ActiveProvider = cfg.ActiveProvider
@@ -203,10 +244,15 @@ func (s *ProviderConfigStore) readStoredSnapshot() (aiConfig, ProviderConfigStor
 	case ai.ContextSchemaOnly, ai.ContextWithSamples, ai.ContextWithResults:
 		snapshot.ContextLevel = ai.ContextLevel(cfg.ContextLevel)
 	}
+	snapshot.UserPromptSettings = cfg.UserPromptSettings
+	snapshot.MCPServers = append([]ai.MCPServerConfig(nil), cfg.MCPServers...)
+	snapshot.MCPHTTPServer = normalizeMCPHTTPServerConfig(cfg.MCPHTTPServer)
+	snapshot.Skills = append([]ai.SkillConfig(nil), cfg.Skills...)
+	snapshot.ResultMasking = ai.NormalizeResultMaskingSettings(cfg.ResultMasking)
 
 	providers := make([]ai.ProviderConfig, 0, len(cfg.Providers))
 	for _, providerConfig := range cfg.Providers {
-		providers = append(providers, normalizeProviderConfig(providerConfig))
+		providers = append(providers, clearRemovedProviderEditorFields(normalizeProviderConfig(clearRemovedProviderEditorFields(providerConfig))))
 	}
 	if providers == nil {
 		providers = []ai.ProviderConfig{}
@@ -216,10 +262,66 @@ func (s *ProviderConfigStore) readStoredSnapshot() (aiConfig, ProviderConfigStor
 	return cfg, snapshot, nil
 }
 
+func providerHasRemovedEditorFields(config ai.ProviderConfig) bool {
+	return len(config.Models) > 0 || config.MaxTokens != 0
+}
+
+// clearRemovedProviderEditorFields 清掉供应商编辑器已移除的字段。
+// ContextWindow 不在其中：它现在是聊天输入区里为当前模型选的上下文档位，
+// 只保留落在该模型可选档位内的值（见 ai.ModelContextProfile.NormalizeWindow），
+// 其余一律归零，表示跟随模型默认。
+func clearRemovedProviderEditorFields(config ai.ProviderConfig) ai.ProviderConfig {
+	config.Models = nil
+	config.MaxTokens = 0
+	if !isPluginProviderConfig(config) {
+		config.ContextWindow = ai.ResolveModelContextProfile(config.Model).NormalizeWindow(config.ContextWindow)
+	}
+	return config
+}
+
+func (s *ProviderConfigStore) loadMCPHTTPServerConfig(config ai.MCPHTTPServerConfig) (ai.MCPHTTPServerConfig, error) {
+	config = normalizeMCPHTTPServerConfig(config)
+	if s.dailySecrets == nil {
+		return config, nil
+	}
+
+	bundle, ok, err := s.dailySecrets.GetMCPHTTPServer()
+	if err != nil {
+		return config, err
+	}
+	if ok {
+		config.Token = strings.TrimSpace(bundle.Token)
+	}
+	return config, nil
+}
+
+func (s *ProviderConfigStore) persistMCPHTTPServerToken(token string) error {
+	if s.dailySecrets == nil {
+		return nil
+	}
+
+	token = strings.TrimSpace(token)
+	if token != "" {
+		return s.dailySecrets.PutMCPHTTPServer(dailysecret.MCPHTTPServerBundle{Token: token})
+	}
+
+	_, exists, err := s.dailySecrets.GetMCPHTTPServer()
+	if err != nil || !exists {
+		return err
+	}
+	return s.dailySecrets.DeleteMCPHTTPServer()
+}
+
 func (s *ProviderConfigStore) loadStoredProviderConfig(config ai.ProviderConfig) (ai.ProviderConfig, bool, error) {
+	if isBuiltinAIProviderConfig(config) {
+		// Account tokens are not provider secrets (see builtinAIAccountKey).
+		rewritten := config.HasSecret || strings.TrimSpace(config.SecretRef) != "" || strings.TrimSpace(config.APIKey) != ""
+		config.HasSecret, config.SecretRef, config.APIKey, config.Headers = false, "", "", nil
+		return config, rewritten, nil
+	}
 	meta, bundle := splitProviderSecrets(config)
 	if bundle.hasAny() {
-		storedMeta, err := persistProviderSecretBundle(s.secretStore, meta, bundle)
+		storedMeta, err := persistProviderSecretBundleWithLocalizer(s.dailySecrets, meta, bundle, s.localizer)
 		if err != nil {
 			return meta, false, err
 		}
@@ -230,33 +332,49 @@ func (s *ProviderConfigStore) loadStoredProviderConfig(config ai.ProviderConfig)
 		return meta, false, nil
 	}
 
-	resolved, err := resolveProviderConfigSecrets(s.secretStore, meta)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return meta, false, nil
-		}
+	if stored, ok, err := s.dailySecrets.GetAIProvider(meta.ID); err != nil {
 		return meta, false, err
+	} else if ok {
+		rewritten := strings.TrimSpace(meta.SecretRef) != ""
+		meta.SecretRef = ""
+		return mergeProviderSecrets(meta, fromDailyProviderBundle(stored)), rewritten, nil
 	}
-	return resolved, false, nil
+
+	if !shouldReadLegacyProviderSecretStore() {
+		meta.HasSecret = false
+		meta.SecretRef = ""
+		return meta, true, nil
+	}
+
+	if strings.TrimSpace(meta.SecretRef) != "" {
+		resolved, err := resolveProviderConfigSecretsFromStoreWithLocalizer(s.secretStore, meta, s.localizer)
+		if err != nil {
+			if os.IsNotExist(err) || secretstore.IsUnavailable(err) {
+				meta.HasSecret = false
+				meta.SecretRef = ""
+				return meta, true, nil
+			}
+			return meta, false, err
+		}
+		_, migratedBundle := splitProviderSecrets(resolved)
+		storedMeta, err := persistProviderSecretBundleWithLocalizer(s.dailySecrets, meta, migratedBundle, s.localizer)
+		if err != nil {
+			return meta, false, err
+		}
+		return mergeProviderSecrets(storedMeta, migratedBundle), true, nil
+	}
+
+	meta.HasSecret = false
+	meta.SecretRef = ""
+	return meta, true, nil
 }
 
 func (s *ProviderConfigStore) loadRuntimeProviderConfig(config ai.ProviderConfig) (ai.ProviderConfig, error) {
-	meta, bundle := splitProviderSecrets(config)
-	if bundle.hasAny() {
-		return mergeProviderSecrets(meta, bundle), nil
-	}
-	if !meta.HasSecret {
-		return meta, nil
-	}
-
-	resolved, err := resolveProviderConfigSecrets(s.secretStore, meta)
-	if err != nil {
-		return meta, err
-	}
-	return resolved, nil
+	runtimeConfig, _, err := s.loadStoredProviderConfig(config)
+	return runtimeConfig, err
 }
 
 func providerNeedsMigration(config ai.ProviderConfig) bool {
 	_, bundle := splitProviderSecrets(normalizeProviderConfig(config))
-	return bundle.hasAny()
+	return bundle.hasAny() || strings.TrimSpace(config.SecretRef) != ""
 }

@@ -1,5 +1,5 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { Card, Row, Col, Statistic, Select, Button, message, Tag, Typography, Tooltip, Spin } from 'antd';
+import React, { useCallback, useState, useEffect, useRef } from 'react';
+import { Card, Row, Col, Statistic, Button, Tag, Typography, Spin } from 'antd';
 import { AreaChart, Area, XAxis, YAxis, Tooltip as RechartsTooltip, ResponsiveContainer, CartesianGrid, Legend, LineChart, Line } from 'recharts';
 import {
   DesktopOutlined,
@@ -13,6 +13,8 @@ import {
 import { useStore } from '../store';
 import { SavedConnection } from '../types';
 import { buildRpcConnectionConfig } from '../utils/connectionRpcConfig';
+import { t, type I18nParams } from '../i18n';
+import { useOptionalI18n } from '../i18n/provider';
 import { RedisGetServerInfo } from '../../wailsjs/go/app/App';
 
 const { Title, Text } = Typography;
@@ -20,11 +22,12 @@ const { Title, Text } = Typography;
 interface RedisMonitorProps {
   connectionId: string;
   redisDB: number;
+  isActive?: boolean;
 }
 
 // Data point for charts
 interface MetricPoint {
-  time: string;
+  timestamp: number;
   qps: number;
   memory: number; // in MB
   memory_rss: number; // in MB
@@ -36,11 +39,29 @@ interface MetricPoint {
 }
 
 const MAX_HISTORY_POINTS = 60; // Keep up to 60 data points
+const POLL_INTERVAL_MS = 2000;
+const formatMetricTimestamp = (timestamp: unknown) => {
+  const value = Number(timestamp);
+  if (!Number.isFinite(value)) return '';
 
-const RedisMonitor: React.FC<RedisMonitorProps> = ({ connectionId, redisDB }) => {
+  return new Date(value).toLocaleTimeString([], {
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+};
+
+const RedisMonitor: React.FC<RedisMonitorProps> = ({ connectionId, redisDB, isActive = true }) => {
   const connections = useStore(state => state.connections);
   const theme = useStore(state => state.theme);
   const darkMode = theme === 'dark';
+  const i18n = useOptionalI18n();
+  const i18nLanguage = i18n?.language;
+  const tr = useCallback(
+    (key: string, params?: I18nParams) => t(key, params, i18nLanguage),
+    [i18nLanguage],
+  );
 
   const [isRunning, setIsRunning] = useState(true);
   const [loading, setLoading] = useState(true);
@@ -50,25 +71,33 @@ const RedisMonitor: React.FC<RedisMonitorProps> = ({ connectionId, redisDB }) =>
   const [currentInfo, setCurrentInfo] = useState<Record<string, string>>({});
   
   // Ref to track if component is mounted to prevent state updates after unmount
-  const mountedRef = useRef(true);
-  // Interval ref
-  const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  // Previous ops counter to calculate QPS if instantaneous_ops_per_sec is not enough
-  const prevMetricsRef = useRef({ prevOps: 0, prevTime: 0 });
-
+  const mountedRef = useRef(false);
+  const monitorActiveRef = useRef(false);
+  const autoRefreshEnabledRef = useRef(false);
+  const pollingGenerationRef = useRef(0);
+  const inFlightGenerationsRef = useRef(new Set<number>());
+  const nextPollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const requestMetricsRef = useRef<(generation: number) => Promise<void>>(async () => undefined);
   const connection = connections.find((c: SavedConnection) => c.id === connectionId);
+  const formatFetchError = useCallback((detail?: unknown) => tr('redis_monitor.message.fetch_failed', {
+    detail: String(detail || tr('common.unknown')),
+  }), [tr]);
 
-  const fetchMetrics = async () => {
+  const fetchMetrics = useCallback(async (generation: number) => {
     if (!connection) return;
 
     try {
       const config = buildRpcConnectionConfig(connection.config, { redisDB });
       const res = await RedisGetServerInfo(config);
       
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current
+        || !monitorActiveRef.current
+        || generation !== pollingGenerationRef.current
+      ) return;
 
       if (!res.success) {
-        setError(res.message || 'Failed to fetch Redis info');
+        setError(formatFetchError(res.message));
         return;
       }
 
@@ -76,8 +105,7 @@ const RedisMonitor: React.FC<RedisMonitorProps> = ({ connectionId, redisDB }) =>
       const infoMap = res.data as Record<string, string>;
       setCurrentInfo(infoMap);
 
-      const now = new Date();
-      const timeStr = now.toLocaleTimeString([], { hour12: false, second: '2-digit' });
+      const timestamp = Date.now();
       
       // Parse values
       const qps = parseInt(infoMap['instantaneous_ops_per_sec'] || '0', 10);
@@ -100,7 +128,7 @@ const RedisMonitor: React.FC<RedisMonitorProps> = ({ connectionId, redisDB }) =>
       });
 
       const point: MetricPoint = {
-        time: timeStr,
+        timestamp,
         qps,
         memory: parseFloat((memBytes / 1024 / 1024).toFixed(2)),
         memory_rss: parseFloat((memRssBytes / 1024 / 1024).toFixed(2)),
@@ -119,41 +147,86 @@ const RedisMonitor: React.FC<RedisMonitorProps> = ({ connectionId, redisDB }) =>
         return next;
       });
 
-      if (loading) setLoading(false);
+      setLoading(false);
 
     } catch (err: any) {
-      if (mountedRef.current) {
-        setError(err.message || 'Unknown error');
-        if (loading) setLoading(false);
+      if (
+        mountedRef.current
+        && monitorActiveRef.current
+        && generation === pollingGenerationRef.current
+      ) {
+        setError(formatFetchError(err?.message || err));
+        setLoading(false);
       }
     }
-  };
+  }, [connection, formatFetchError, redisDB]);
+
+  const clearNextPollTimer = useCallback(() => {
+    if (nextPollTimerRef.current === null) return;
+    clearTimeout(nextPollTimerRef.current);
+    nextPollTimerRef.current = null;
+  }, []);
+
+  const requestMetrics = useCallback(async (generation: number) => {
+    if (
+      !monitorActiveRef.current
+      || generation !== pollingGenerationRef.current
+      || inFlightGenerationsRef.current.has(generation)
+    ) return;
+
+    clearNextPollTimer();
+    inFlightGenerationsRef.current.add(generation);
+    try {
+      await fetchMetrics(generation);
+    } finally {
+      inFlightGenerationsRef.current.delete(generation);
+      if (
+        mountedRef.current
+        && monitorActiveRef.current
+        && autoRefreshEnabledRef.current
+        && generation === pollingGenerationRef.current
+      ) {
+        nextPollTimerRef.current = setTimeout(() => {
+          nextPollTimerRef.current = null;
+          void requestMetricsRef.current(generation);
+        }, POLL_INTERVAL_MS);
+      }
+    }
+  }, [clearNextPollTimer, fetchMetrics]);
+  requestMetricsRef.current = requestMetrics;
 
   useEffect(() => {
     mountedRef.current = true;
-    fetchMetrics(); // initial fetch
     return () => {
       mountedRef.current = false;
-      if (intervalRef.current) clearInterval(intervalRef.current);
+      monitorActiveRef.current = false;
+      autoRefreshEnabledRef.current = false;
+      pollingGenerationRef.current += 1;
+      inFlightGenerationsRef.current.clear();
+      clearNextPollTimer();
     };
-  }, []);
+  }, [clearNextPollTimer]);
 
   useEffect(() => {
-    if (intervalRef.current) {
-      clearInterval(intervalRef.current);
-    }
-    
-    if (isRunning) {
-      intervalRef.current = setInterval(fetchMetrics, 2000); // 2 second interval
-    }
-    
+    clearNextPollTimer();
+    const generation = ++pollingGenerationRef.current;
+    const monitorActive = isActive && Boolean(connection);
+    monitorActiveRef.current = monitorActive;
+    autoRefreshEnabledRef.current = monitorActive && isRunning;
+    if (autoRefreshEnabledRef.current) void requestMetricsRef.current(generation);
+
     return () => {
-      if (intervalRef.current) clearInterval(intervalRef.current);
+      if (pollingGenerationRef.current !== generation) return;
+      pollingGenerationRef.current += 1;
+      monitorActiveRef.current = false;
+      autoRefreshEnabledRef.current = false;
+      inFlightGenerationsRef.current.delete(generation);
+      clearNextPollTimer();
     };
-  }, [isRunning, connectionId, redisDB, connection]);
+  }, [clearNextPollTimer, connection, isActive, isRunning, requestMetrics]);
 
   if (!connection) {
-    return <div style={{ padding: 20 }}>Connection not found.</div>;
+    return <div style={{ padding: 20 }}>{tr('redis_monitor.state.connection_not_found')}</div>;
   }
 
   // Determine styles for charts based on theme
@@ -183,7 +256,7 @@ const RedisMonitor: React.FC<RedisMonitorProps> = ({ connectionId, redisDB }) =>
         <div>
           <Title level={3} style={{ margin: 0, fontWeight: 600 }}>
             <DashboardOutlined style={{ marginRight: 8, color: '#1677ff' }} />
-            Redis 实例监控
+            {tr('redis_monitor.title.instance')}
           </Title>
           <Text type="secondary">
             {connection.name} 
@@ -200,10 +273,13 @@ const RedisMonitor: React.FC<RedisMonitorProps> = ({ connectionId, redisDB }) =>
             icon={isRunning ? <PauseCircleOutlined /> : <PlayCircleOutlined />} 
             onClick={() => setIsRunning(!isRunning)}
           >
-            {isRunning ? '暂停刷新' : '恢复刷新'}
+            {isRunning ? tr('redis_monitor.action.pause_refresh') : tr('redis_monitor.action.resume_refresh')}
           </Button>
-          <Button icon={<ReloadOutlined />} onClick={fetchMetrics}>
-            立即刷新
+          <Button
+            icon={<ReloadOutlined />}
+            onClick={() => { void requestMetricsRef.current(pollingGenerationRef.current); }}
+          >
+            {tr('redis_monitor.action.refresh_now')}
           </Button>
         </div>
       </div>
@@ -212,27 +288,27 @@ const RedisMonitor: React.FC<RedisMonitorProps> = ({ connectionId, redisDB }) =>
         <Col span={6}>
           <Card bordered={false} style={{ background: cardBgColor, borderRadius: 8, boxShadow: '0 1px 2px 0 rgba(0,0,0,0.03)' }}>
             <Statistic 
-              title={<span style={{ fontWeight: 500 }}><DesktopOutlined /> 已用内存 (Used)</span>}
+              title={<span style={{ fontWeight: 500 }}><DesktopOutlined /> {tr('redis_monitor.metric.memory_used')}</span>}
               value={getFormatMemoryString(currentInfo.used_memory || '0')}
               valueStyle={{ color: '#eb2f96', fontWeight: 600 }}
-              suffix={<Text type="secondary" style={{ fontSize: 13, marginLeft: 8 }}>Peak: {getFormatMemoryString(currentInfo.used_memory_peak || '0')}</Text>}
+              suffix={<Text type="secondary" style={{ fontSize: 13, marginLeft: 8 }}>{tr('redis_monitor.metric.memory_peak', { value: getFormatMemoryString(currentInfo.used_memory_peak || '0') })}</Text>}
             />
           </Card>
         </Col>
         <Col span={6}>
           <Card bordered={false} style={{ background: cardBgColor, borderRadius: 8, boxShadow: '0 1px 2px 0 rgba(0,0,0,0.03)' }}>
             <Statistic 
-              title={<span style={{ fontWeight: 500 }}><ApiOutlined /> 客户端数量 (Clients)</span>}
+              title={<span style={{ fontWeight: 500 }}><ApiOutlined /> {tr('redis_monitor.metric.clients')}</span>}
               value={currentInfo.connected_clients || '0'}
               valueStyle={{ color: '#1677ff', fontWeight: 600 }}
-              suffix={<Text type="secondary" style={{ fontSize: 13, marginLeft: 8 }}>Blocked: {currentInfo.blocked_clients || '0'}</Text>}
+              suffix={<Text type="secondary" style={{ fontSize: 13, marginLeft: 8 }}>{tr('redis_monitor.metric.blocked_clients', { value: currentInfo.blocked_clients || '0' })}</Text>}
             />
           </Card>
         </Col>
         <Col span={6}>
           <Card bordered={false} style={{ background: cardBgColor, borderRadius: 8, boxShadow: '0 1px 2px 0 rgba(0,0,0,0.03)' }}>
             <Statistic 
-              title={<span style={{ fontWeight: 500 }}><HddOutlined /> 吞吐量 (OPS)</span>}
+              title={<span style={{ fontWeight: 500 }}><HddOutlined /> {tr('redis_monitor.metric.ops')}</span>}
               value={currentInfo.instantaneous_ops_per_sec || '0'}
               valueStyle={{ color: '#52c41a', fontWeight: 600 }}
               suffix={<Text type="secondary" style={{ fontSize: 13, marginLeft: 8 }}>cmds/s</Text>}
@@ -242,10 +318,10 @@ const RedisMonitor: React.FC<RedisMonitorProps> = ({ connectionId, redisDB }) =>
         <Col span={6}>
           <Card bordered={false} style={{ background: cardBgColor, borderRadius: 8, boxShadow: '0 1px 2px 0 rgba(0,0,0,0.03)' }}>
             <Statistic 
-              title={<span style={{ fontWeight: 500 }}>启动时长 (Uptime)</span>}
+              title={<span style={{ fontWeight: 500 }}>{tr('redis_monitor.metric.uptime')}</span>}
               value={getUptimeString(currentInfo.uptime_in_seconds || '0')}
               valueStyle={{ color: '#fa8c16', fontWeight: 600 }}
-              suffix={<Text type="secondary" style={{ fontSize: 13, marginLeft: 8 }}>Days: {currentInfo.uptime_in_days || '0'}</Text>}
+              suffix={<Text type="secondary" style={{ fontSize: 13, marginLeft: 8 }}>{tr('redis_monitor.metric.days', { value: currentInfo.uptime_in_days || '0' })}</Text>}
             />
           </Card>
         </Col>
@@ -255,7 +331,7 @@ const RedisMonitor: React.FC<RedisMonitorProps> = ({ connectionId, redisDB }) =>
         <Col span={12}>
           <Card 
             bordered={false} 
-            title="请求吞吐量 (QPS)" 
+            title={tr('redis_monitor.chart.qps')}
             style={{ background: cardBgColor, borderRadius: 8, height: 350, boxShadow: '0 1px 2px 0 rgba(0,0,0,0.03)' }}
             styles={{ body: { padding: '16px 16px 0 0', height: 290 } }}
           >
@@ -268,11 +344,22 @@ const RedisMonitor: React.FC<RedisMonitorProps> = ({ connectionId, redisDB }) =>
                   </linearGradient>
                 </defs>
                 <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={chartGridColor} />
-                <XAxis dataKey="time" tick={{ fill: chartTextColor, fontSize: 12 }} axisLine={false} tickLine={false} minTickGap={20} />
+                <XAxis
+                  dataKey="timestamp"
+                  type="number"
+                  scale="time"
+                  domain={['dataMin', 'dataMax']}
+                  tickFormatter={formatMetricTimestamp}
+                  tick={{ fill: chartTextColor, fontSize: 12 }}
+                  axisLine={false}
+                  tickLine={false}
+                  minTickGap={20}
+                />
                 <YAxis tick={{ fill: chartTextColor, fontSize: 12 }} axisLine={false} tickLine={false} />
                 <RechartsTooltip 
                   contentStyle={{ backgroundColor: cardBgColor, border: `1px solid ${chartGridColor}`, borderRadius: 6 }}
                   itemStyle={{ fontWeight: 600 }}
+                  labelFormatter={formatMetricTimestamp}
                 />
                 <Area type="monotone" dataKey="qps" name="QPS" stroke="#52c41a" strokeWidth={2} fillOpacity={1} fill="url(#colorQps)" isAnimationActive={false} />
               </AreaChart>
@@ -283,23 +370,34 @@ const RedisMonitor: React.FC<RedisMonitorProps> = ({ connectionId, redisDB }) =>
         <Col span={12}>
           <Card 
             bordered={false} 
-            title="内存开销 (Memory)" 
+            title={tr('redis_monitor.chart.memory')}
             style={{ background: cardBgColor, borderRadius: 8, height: 350, boxShadow: '0 1px 2px 0 rgba(0,0,0,0.03)' }}
             styles={{ body: { padding: '16px 16px 0 0', height: 290 } }}
           >
             <ResponsiveContainer width="100%" height="100%">
               <LineChart data={history} margin={{ top: 10, right: 10, left: 10, bottom: 0 }}>
                 <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={chartGridColor} />
-                <XAxis dataKey="time" tick={{ fill: chartTextColor, fontSize: 12 }} axisLine={false} tickLine={false} minTickGap={20} />
+                <XAxis
+                  dataKey="timestamp"
+                  type="number"
+                  scale="time"
+                  domain={['dataMin', 'dataMax']}
+                  tickFormatter={formatMetricTimestamp}
+                  tick={{ fill: chartTextColor, fontSize: 12 }}
+                  axisLine={false}
+                  tickLine={false}
+                  minTickGap={20}
+                />
                 <YAxis tick={{ fill: chartTextColor, fontSize: 12 }} axisLine={false} tickLine={false} domain={['auto', 'auto']} />
                 <RechartsTooltip 
                   contentStyle={{ backgroundColor: cardBgColor, border: `1px solid ${chartGridColor}`, borderRadius: 6 }}
                   itemStyle={{ fontWeight: 600 }}
                   formatter={(value: any) => [`${value} MB`]}
+                  labelFormatter={formatMetricTimestamp}
                 />
                 <Legend verticalAlign="top" height={36}/>
-                <Line type="monotone" dataKey="memory" name="Used Memory" stroke="#eb2f96" strokeWidth={2} dot={false} isAnimationActive={false} />
-                <Line type="monotone" dataKey="memory_rss" name="RSS Memory" stroke="#722ed1" strokeWidth={2} dot={false} isAnimationActive={false} />
+                <Line type="monotone" dataKey="memory" name={tr('redis_monitor.series.used_memory')} stroke="#eb2f96" strokeWidth={2} dot={false} isAnimationActive={false} />
+                <Line type="monotone" dataKey="memory_rss" name={tr('redis_monitor.series.rss_memory')} stroke="#722ed1" strokeWidth={2} dot={false} isAnimationActive={false} />
               </LineChart>
             </ResponsiveContainer>
           </Card>
@@ -310,23 +408,34 @@ const RedisMonitor: React.FC<RedisMonitorProps> = ({ connectionId, redisDB }) =>
         <Col span={12}>
           <Card 
             bordered={false} 
-            title="CPU 使用率 (CPU Usage)" 
+            title={tr('redis_monitor.chart.cpu_usage')}
             style={{ background: cardBgColor, borderRadius: 8, height: 300, boxShadow: '0 1px 2px 0 rgba(0,0,0,0.03)' }}
             styles={{ body: { padding: '16px 16px 0 0', height: 240 } }}
           >
             <ResponsiveContainer width="100%" height="100%">
               <LineChart data={history} margin={{ top: 10, right: 10, left: 10, bottom: 0 }}>
                 <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={chartGridColor} />
-                <XAxis dataKey="time" tick={{ fill: chartTextColor, fontSize: 12 }} axisLine={false} tickLine={false} minTickGap={20} />
+                <XAxis
+                  dataKey="timestamp"
+                  type="number"
+                  scale="time"
+                  domain={['dataMin', 'dataMax']}
+                  tickFormatter={formatMetricTimestamp}
+                  tick={{ fill: chartTextColor, fontSize: 12 }}
+                  axisLine={false}
+                  tickLine={false}
+                  minTickGap={20}
+                />
                 <YAxis tick={{ fill: chartTextColor, fontSize: 12 }} axisLine={false} tickLine={false} />
                 <RechartsTooltip 
                   contentStyle={{ backgroundColor: cardBgColor, border: `1px solid ${chartGridColor}`, borderRadius: 6 }}
                   itemStyle={{ fontWeight: 600 }}
                   formatter={(value: any) => [`${value} s`]}
+                  labelFormatter={formatMetricTimestamp}
                 />
                 <Legend verticalAlign="top" height={36}/>
-                <Line type="monotone" dataKey="cpuSys" name="System" stroke="#cf1322" strokeWidth={2} dot={false} isAnimationActive={false} />
-                <Line type="monotone" dataKey="cpuUser" name="User" stroke="#1677ff" strokeWidth={2} dot={false} isAnimationActive={false} />
+                <Line type="monotone" dataKey="cpuSys" name={tr('redis_monitor.series.system')} stroke="#cf1322" strokeWidth={2} dot={false} isAnimationActive={false} />
+                <Line type="monotone" dataKey="cpuUser" name={tr('redis_monitor.series.user')} stroke="#1677ff" strokeWidth={2} dot={false} isAnimationActive={false} />
               </LineChart>
             </ResponsiveContainer>
           </Card>
@@ -335,23 +444,34 @@ const RedisMonitor: React.FC<RedisMonitorProps> = ({ connectionId, redisDB }) =>
         <Col span={12}>
           <Card 
             bordered={false} 
-            title="连接信息 (Clients & Keys)" 
+            title={tr('redis_monitor.chart.clients_keys')}
             style={{ background: cardBgColor, borderRadius: 8, height: 300, boxShadow: '0 1px 2px 0 rgba(0,0,0,0.03)' }}
             styles={{ body: { padding: '16px 16px 0 0', height: 240 } }}
           >
             <ResponsiveContainer width="100%" height="100%">
               <LineChart data={history} margin={{ top: 10, right: 10, left: 10, bottom: 0 }}>
                 <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={chartGridColor} />
-                <XAxis dataKey="time" tick={{ fill: chartTextColor, fontSize: 12 }} axisLine={false} tickLine={false} minTickGap={20} />
+                <XAxis
+                  dataKey="timestamp"
+                  type="number"
+                  scale="time"
+                  domain={['dataMin', 'dataMax']}
+                  tickFormatter={formatMetricTimestamp}
+                  tick={{ fill: chartTextColor, fontSize: 12 }}
+                  axisLine={false}
+                  tickLine={false}
+                  minTickGap={20}
+                />
                 <YAxis yAxisId="left" tick={{ fill: chartTextColor, fontSize: 12 }} axisLine={false} tickLine={false} />
                 <YAxis yAxisId="right" orientation="right" tick={{ fill: chartTextColor, fontSize: 12 }} axisLine={false} tickLine={false} />
                 <RechartsTooltip 
                   contentStyle={{ backgroundColor: cardBgColor, border: `1px solid ${chartGridColor}`, borderRadius: 6 }}
                   itemStyle={{ fontWeight: 600 }}
+                  labelFormatter={formatMetricTimestamp}
                 />
                 <Legend verticalAlign="top" height={36}/>
-                <Line yAxisId="left" type="stepAfter" dataKey="clients" name="Clients" stroke="#1677ff" strokeWidth={2} dot={false} isAnimationActive={false} />
-                <Line yAxisId="right" type="stepAfter" dataKey="keys" name="Total Keys" stroke="#fa8c16" strokeWidth={2} dot={false} isAnimationActive={false} />
+                <Line yAxisId="left" type="stepAfter" dataKey="clients" name={tr('redis_monitor.series.clients')} stroke="#1677ff" strokeWidth={2} dot={false} isAnimationActive={false} />
+                <Line yAxisId="right" type="stepAfter" dataKey="keys" name={tr('redis_monitor.series.total_keys')} stroke="#fa8c16" strokeWidth={2} dot={false} isAnimationActive={false} />
               </LineChart>
             </ResponsiveContainer>
           </Card>
@@ -359,7 +479,7 @@ const RedisMonitor: React.FC<RedisMonitorProps> = ({ connectionId, redisDB }) =>
       </Row>
 
       <div style={{ marginTop: 24 }}>
-        <Card bordered={false} title="详细服务器参数" style={{ background: cardBgColor, borderRadius: 8 }}>
+        <Card bordered={false} title={tr('redis_monitor.server_details.title')} style={{ background: cardBgColor, borderRadius: 8 }}>
           <div style={{ columnCount: 3, columnGap: 40 }}>
             {['redis_version', 'os', 'arch_bits', 'multiplexing_api', 'gcc_version', 'run_id', 'tcp_port', 'uptime_in_days', 'hz', 'lru_clock', 'role', 'maxmemory_human', 'maxmemory_policy', 'mem_fragmentation_ratio', 'keyspace_hits', 'keyspace_misses', 'total_connections_received'].map(key => (
               currentInfo[key] ? (

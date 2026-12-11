@@ -1,0 +1,300 @@
+name: Backend Tests
+
+# dev is the integration branch. main and release/** are included because
+# release.yml waits for the CI Gate check on the tagged commit.
+on:
+  pull_request:
+    branches:
+      - dev
+      - main
+      - 'release/**'
+  push:
+    branches:
+      - dev
+      - main
+      - 'release/**'
+  # 02:00 Asia/Shanghai: full frontend suite runs here, not on every PR.
+  schedule:
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+
+concurrency:
+  # Nightly full runs must not queue PR checks behind a 60-minute suite.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  # main / release/** 与夜间全量任务不取消以保障发版门禁；dev 与 PR 连续推送立即取消过期运行。
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/heads/release/') && github.event_name != 'schedule' }}
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    name: Frontend clean build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+      - name: Setup Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install locked dependencies
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+      - name: Test gallery browser adapters
+        working-directory: frontend
+        run: npm test -- src/backgroundGallery
+      - name: Test i18n key resolution invariant
+        working-directory: frontend
+        # 插件动态 key（如 plugin.state.*）也在该不变量覆盖范围内。
+        run: npm test -- src/i18n/keyResolution.test.ts --maxWorkers=1 --minWorkers=1
+
+      - name: Test plugin extension UI contracts
+        working-directory: frontend
+        # 覆盖整个插件前端树：根目录的清单解码、界面校验和文案一致性测试
+        # 同样在门禁内，不能只跑四个子目录。
+        run: npm test -- src/plugins --maxWorkers=2 --minWorkers=1
+      - name: Test independent TypeScript plugin SDK
+        working-directory: sdk/typescript
+        run: |
+          node ../../frontend/node_modules/typescript/bin/tsc --noEmit -p tsconfig.json
+          node ../../frontend/node_modules/typescript/bin/tsc --noEmit --strict --target ES2022 --module ESNext --moduleResolution Bundler --lib ES2022,DOM test/manifest-types.ts
+          node ../../frontend/node_modules/vitest/vitest.mjs run --config vitest.config.mjs
+      - name: Test Hive connection dialect and pagination
+        working-directory: frontend
+        run: npm test -- src/utils/hive src/components/connectionModal/Hive src/components/dataViewer/hive --maxWorkers=2 --minWorkers=1
+      - name: Build frontend
+        working-directory: frontend
+        run: npm run build
+
+  frontend-full:
+    name: Full frontend suite
+    # PRs run the targeted frontend checks in `frontend`; the full 1,400+
+    # Vitest files run nightly and on manual dispatch only.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+      - name: Setup Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install locked dependencies
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+      - name: Run all frontend tests
+        working-directory: frontend
+        run: npm test -- --maxWorkers=2 --minWorkers=1
+
+  full:
+    name: Full backend suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Prepare frontend embed
+        shell: bash
+        run: |
+          mkdir -p frontend/dist
+          printf '<!doctype html><title>GoNavi test</title>\n' > frontend/dist/index.html
+          cp tools/stub-dist.tar.br frontend/dist.tar.br
+
+      - name: Install Wails Linux build dependencies
+        # assets_prod_test.go 引入 wails/v2/pkg/assetserver，linux 上经
+        # assetserver_webview.go 无条件依赖 webkit2gtk CGO，缺少时根包
+        # 测试构建直接失败。ubuntu-24.04 起 libwebkit2gtk-4.0-dev 已移除，
+        # 安装 4.1 开发包并配合 webkit2_41 构建标签（wails v2.11 原生支持）。
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev
+
+      - name: Check Linux Wails build tags
+        run: python3 tools/backend-workflow.test.py
+
+      - name: Run backend tests
+        run: go test -tags webkit2_41 ./... -count=1 -timeout=30m
+
+  driver-suites:
+    name: Driver build-tag suites
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Prepare frontend embed
+        shell: bash
+        run: |
+          mkdir -p frontend/dist
+          printf '<!doctype html><title>GoNavi test</title>\n' > frontend/dist/index.html
+          cp tools/stub-dist.tar.br frontend/dist.tar.br
+
+      - name: Install Wails Linux build dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev
+
+      # DuckDB 附加模块带 gonavi_duckdb_driver 构建标签（需 CGO），主套件
+      # 的 webkit2_41 标签不编译这批文件；单独跑一遍防止无覆盖回归。
+      - name: Run DuckDB driver tests
+        env:
+          CGO_ENABLED: 1
+        # App tests include Wails assetserver CGO even when -run selects only DuckDB.
+        run: go test -tags webkit2_41,gonavi_duckdb_driver ./internal/db/ ./internal/app/ -run 'DuckDB|Attach|Slugify|SavedConnection|ConnectionSecret|BuildDuckDB|SameExternal|ParseDuckDB|SecretCleanup' -count=1 -timeout=30m
+
+      # Kafka、RocketMQ、Pulsar 改为驱动代理后带各自的构建标签，主套件不再编译这批
+      # 文件；单独跑一遍保留原有覆盖。
+      - name: Run message queue driver tests
+        run: go test -tags gonavi_kafka_driver,gonavi_rocketmq_driver,gonavi_pulsar_driver ./internal/db/ -count=1 -timeout=30m
+
+      # HiveServer2 implementations are excluded from the lite/default build.
+      - name: Run HiveServer2 protocol and family tests
+        env:
+          CGO_ENABLED: 0
+        run: go test -tags gonavi_hive_driver ./internal/db/ ./internal/hivesql/ ./cmd/optional-driver-agent/ -count=1 -timeout=15m
+
+      - name: Test Hive authentication fixture safety
+        run: |
+          go test -tags gonavi_hive_driver ./testdata/hive/auth/probe -count=1
+          python3 -B -m unittest discover -s testdata/hive/auth -p test_render_hive_auth.py
+
+      - name: Run Hive lifecycle and value race tests
+        env:
+          CGO_ENABLED: 1
+        run: go test -race -tags gonavi_hive_driver ./internal/db/ ./internal/hivesql/ -run Hive -count=1 -timeout=15m
+
+      # The default suite excludes native SQL Server files used by driver-agent builds.
+      - name: Run SQL Server driver tests
+        run: go test -tags gonavi_sqlserver_driver ./internal/db/ -count=1 -timeout=30m
+
+  marketplace-contract:
+    name: Plugin and marketplace contract tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: 'go.mod'
+      - name: Test plugin and marketplace client races
+        run: go test -race ./internal/plugin ./internal/pluginmarket -count=1 -timeout=10m
+      - name: Test datasource adapter lifecycle races
+        run: go test -race ./internal/db -run '^TestPluginDatabase' -count=1 -timeout=5m
+      - name: Test plugin AI provider streaming races
+        run: go test -race ./internal/ai/provider -run '^TestPlugin' -count=1 -timeout=5m
+      - name: Test plugin exporter snapshot races
+        run: go test -race ./internal/dataexport -run '^TestPlugin' -count=1 -timeout=5m
+      - name: Test independent plugin SDK and examples
+        run: |
+          go -C sdk/go test -race ./... -count=1
+          go -C examples/plugins test ./... -count=1
+
+  platform-sensitive:
+    name: Platform-sensitive tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - macos-latest
+          - windows-latest
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Test AI file errors
+        run: go test ./internal/ai/service -run '^TestMCPClientInstallConfigIOFailuresUseServiceLanguage$' -count=1
+
+      - name: Test Claude CLI timing
+        run: go test ./internal/ai/provider -run '^TestClaudeCLIProvider_(ChatStreamUsesRequestTimeoutWhenNoMeaningfulResponseArrives|ChatStreamAllowsDelayedMeaningfulResponse)$' -count=1
+
+      - name: Test JVM fixtures
+        run: go test ./internal/jvm -run '^(TestAgentProviderRealAgentRoundTrip|TestHTTPProviderRealEndpointRoundTrip|TestJMXProviderRealJMXRoundTrip)$' -count=1 -timeout=5m
+
+      - name: Test plugin process isolation and market client
+        run: go test ./internal/plugin ./internal/pluginmarket ./internal/nativewindow -count=1 -timeout=5m
+
+      - name: Test plugin datasource adapter and host integration
+        run: go test ./internal/db ./internal/app ./internal/mcpserver ./internal/ai/provider ./internal/ai/service ./internal/dataexport -run '^TestPlugin' -count=1 -timeout=5m
+
+      - name: Test HiveServer2 portable protocol implementation
+        env:
+          CGO_ENABLED: 0
+        run: go test -tags gonavi_hive_driver ./internal/db/ ./internal/hivesql/ ./cmd/optional-driver-agent/ -run Hive -count=1 -timeout=10m
+
+      - name: Test optional driver-agent cleanup
+        run: go test ./internal/db -run '^TestOptionalDriverAgentUnresponsiveProcessIsReapedAfterTimeout$' -count=1
+
+      - name: Test macOS file association plist contract
+        if: runner.os == 'macOS'
+        run: python3 tools/macos-file-associations.test.py
+
+  gate:
+    name: CI Gate
+    # 这是 PR Review 与分支保护读取的权威检查。它本身不跑测试，
+    # 只把上面的必过 job 汇总成一个稳定名字，避免调用方绑定矩阵 job 名。
+    needs:
+      - frontend
+      - full
+      - driver-suites
+      - marketplace-contract
+      - platform-sensitive
+      - frontend-full
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every backend job to pass
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "$NEEDS_JSON" | jq .
+          jq -e '
+            .frontend.result == "success" and
+            .full.result == "success" and
+            .["driver-suites"].result == "success" and
+            .["marketplace-contract"].result == "success" and
+            .["platform-sensitive"].result == "success" and
+            (.["frontend-full"].result == "success" or .["frontend-full"].result == "skipped")
+          ' <<<"$NEEDS_JSON"

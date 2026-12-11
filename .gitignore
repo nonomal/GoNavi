@@ -10,22 +10,55 @@ build/bin/
 
 # wails / node artifacts (按需)
 node_modules/
+frontend/wailsjs/tsconfig.json
+__pycache__/
+*.py[cod]
 
 dist/
+frontend/dist.tar.br
 .DS_Store
 .gemini-clipboard
+.env
+docker.*.env
 GoNavi-Wails
 GoNavi-Wails.exe
+/optional-driver-agent
+/optional-driver-agent.exe
 .ace-tool/
 .superpowers/
+# Local agent working dirs only. Root AGENTS.md / CLAUDE.md are project conventions and must be committed.
 .claude/
 .gemini/
+.playwright-mcp/
+.playwright-cli/
+/output/playwright/
+.zcode/
 **/tmpclaude-*
 docs/superpowers/
 docs/需求追踪/
 
-CLAUDE.md
-**/CLAUDE.md
 .worktrees
 docs
+!docs/
+docs/*
+!docs/download-cdn-operations.md
+!docs/background-gallery-operations.md
+!docs/font-gallery-operations.md
+!docs/windows7-support.md
+!docs/plugins/
+!docs/plugins/**
+!docs/subsystems/
+!docs/subsystems/**
+!docs/superpowers/
+docs/superpowers/*
+!docs/superpowers/specs/
+docs/superpowers/specs/*
+!docs/superpowers/specs/2026-10-16-remote-background-gallery-design.md
+!docs/superpowers/specs/2026-10-16-remote-background-gallery-tasks.md
+!docs/blog/
+!docs/blog/**
 .tmp_superpowers_edit
+.gonavi-dev-signing-identity
+
+# Wails v3 local build output
+bin/

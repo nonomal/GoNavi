@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -26,10 +27,11 @@ const (
 )
 
 type LocalForwarder struct {
-	LocalAddr  string
-	RemoteAddr string
-	ProxyAddr  string
-	ProxyType  string
+	LocalAddr   string
+	RemoteAddr  string
+	ProxyAddr   string
+	ProxyType   string
+	dialTimeout time.Duration
 
 	cfg       connection.ProxyConfig
 	listener  net.Listener
@@ -57,85 +59,106 @@ func NormalizeConfig(config connection.ProxyConfig) (connection.ProxyConfig, err
 	switch result.Type {
 	case "socks5", "socks5h", "http":
 	default:
-		return result, fmt.Errorf("不支持的代理类型：%s", config.Type)
+		return result, proxyTextError("proxy.backend.error.unsupported_type", map[string]any{"type": config.Type})
 	}
 	if result.Type == "socks5h" {
 		result.Type = "socks5"
 	}
 	if result.Host == "" {
-		return result, fmt.Errorf("代理主机为空")
+		return result, proxyTextError("proxy.backend.error.host_empty", nil)
 	}
 	if result.Port <= 0 || result.Port > 65535 {
-		return result, fmt.Errorf("代理端口无效：%d", result.Port)
+		return result, proxyTextError("proxy.backend.error.port_invalid", map[string]any{"port": result.Port})
 	}
 	return result, nil
 }
 
 func GetOrCreateLocalForwarder(proxyConfig connection.ProxyConfig, remoteHost string, remotePort int) (*LocalForwarder, error) {
+	return GetOrCreateLocalForwarderWithTimeout(proxyConfig, remoteHost, remotePort, defaultDialTimeout)
+}
+
+func GetOrCreateLocalForwarderWithTimeout(proxyConfig connection.ProxyConfig, remoteHost string, remotePort int, timeout time.Duration) (*LocalForwarder, error) {
 	cfg, err := NormalizeConfig(proxyConfig)
 	if err != nil {
 		return nil, err
 	}
+	if timeout <= 0 {
+		timeout = defaultDialTimeout
+	}
 	if strings.TrimSpace(remoteHost) == "" || remotePort <= 0 {
-		return nil, fmt.Errorf("无效的远端地址：%s:%d", remoteHost, remotePort)
+		return nil, proxyTextError("proxy.backend.error.remote_addr_invalid", map[string]any{
+			"address": fmt.Sprintf("%s:%d", remoteHost, remotePort),
+		})
 	}
 
-	key := forwarderCacheKey(cfg, remoteHost, remotePort)
+	key := forwarderCacheKey(cfg, remoteHost, remotePort, timeout)
 	forwarderMu.RLock()
-	forwarder, exists := localForwarders[key]
+	if existing, ok := localForwarders[key]; ok && existing != nil && !existing.IsClosed() {
+		forwarderMu.RUnlock()
+		return existing, nil
+	}
 	forwarderMu.RUnlock()
-	if exists && forwarder != nil && !forwarder.IsClosed() {
-		return forwarder, nil
-	}
 
-	if exists {
-		forwarderMu.Lock()
+	forwarderMu.Lock()
+	defer forwarderMu.Unlock()
+	if existing, ok := localForwarders[key]; ok {
+		if existing != nil && !existing.IsClosed() {
+			return existing, nil
+		}
 		delete(localForwarders, key)
-		forwarderMu.Unlock()
 	}
 
-	next, err := NewLocalForwarder(cfg, remoteHost, remotePort)
+	next, err := newLocalForwarder(cfg, remoteHost, remotePort, timeout)
 	if err != nil {
 		return nil, err
 	}
-
-	forwarderMu.Lock()
 	localForwarders[key] = next
-	forwarderMu.Unlock()
 	return next, nil
 }
 
-func forwarderCacheKey(cfg connection.ProxyConfig, remoteHost string, remotePort int) string {
+func forwarderCacheKey(cfg connection.ProxyConfig, remoteHost string, remotePort int, timeouts ...time.Duration) string {
 	trimmedHost := strings.TrimSpace(remoteHost)
 	credential := cfg.User + "\x00" + cfg.Password
 	credentialHash := sha256.Sum256([]byte(credential))
 	// 仅保留短指纹用于区分不同认证信息，避免在 key 日志中泄露明文口令。
 	fingerprint := hex.EncodeToString(credentialHash[:8])
-	return fmt.Sprintf("%s://%s:%d@%s:%d#%s", cfg.Type, cfg.Host, cfg.Port, trimmedHost, remotePort, fingerprint)
+	timeout := defaultDialTimeout
+	if len(timeouts) > 0 && timeouts[0] > 0 {
+		timeout = timeouts[0]
+	}
+	return fmt.Sprintf("%s://%s:%d@%s:%d#%s#t=%s", cfg.Type, cfg.Host, cfg.Port, trimmedHost, remotePort, fingerprint, timeout)
 }
 
 func NewLocalForwarder(proxyConfig connection.ProxyConfig, remoteHost string, remotePort int) (*LocalForwarder, error) {
+	return newLocalForwarder(proxyConfig, remoteHost, remotePort, defaultDialTimeout)
+}
+
+func newLocalForwarder(proxyConfig connection.ProxyConfig, remoteHost string, remotePort int, timeout time.Duration) (*LocalForwarder, error) {
 	cfg, err := NormalizeConfig(proxyConfig)
 	if err != nil {
 		return nil, err
 	}
+	if timeout <= 0 {
+		timeout = defaultDialTimeout
+	}
 
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return nil, fmt.Errorf("创建本地代理监听失败：%w", err)
+		return nil, proxyWrapError("proxy.backend.error.listen_failed", map[string]any{"detail": err.Error()}, err)
 	}
 
 	localAddr := listener.Addr().String()
 	remoteAddr := net.JoinHostPort(strings.TrimSpace(remoteHost), fmt.Sprintf("%d", remotePort))
 	proxyAddr := net.JoinHostPort(cfg.Host, fmt.Sprintf("%d", cfg.Port))
 	forwarder := &LocalForwarder{
-		LocalAddr:  localAddr,
-		RemoteAddr: remoteAddr,
-		ProxyAddr:  proxyAddr,
-		ProxyType:  cfg.Type,
-		cfg:        cfg,
-		listener:   listener,
-		closeChan:  make(chan struct{}),
+		LocalAddr:   localAddr,
+		RemoteAddr:  remoteAddr,
+		ProxyAddr:   proxyAddr,
+		ProxyType:   cfg.Type,
+		dialTimeout: timeout,
+		cfg:         cfg,
+		listener:    listener,
+		closeChan:   make(chan struct{}),
 	}
 
 	go forwarder.forward()
@@ -162,7 +185,7 @@ func (f *LocalForwarder) forward() {
 func (f *LocalForwarder) handleConnection(localConn net.Conn) {
 	defer localConn.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), defaultDialTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), f.dialTimeout)
 	remoteConn, err := dialThroughProxy(ctx, f.cfg, "tcp", f.RemoteAddr)
 	cancel()
 	if err != nil {
@@ -241,7 +264,7 @@ func dialThroughProxy(ctx context.Context, cfg connection.ProxyConfig, network, 
 	case "http":
 		return dialHTTPConnect(ctx, cfg, address)
 	default:
-		return nil, fmt.Errorf("不支持的代理类型：%s", cfg.Type)
+		return nil, proxyTextError("proxy.backend.error.unsupported_type", map[string]any{"type": cfg.Type})
 	}
 }
 
@@ -254,9 +277,9 @@ func dialSOCKS5(ctx context.Context, cfg connection.ProxyConfig, network, addres
 			Password: cfg.Password,
 		}
 	}
-	dialer, err := xproxy.SOCKS5("tcp", proxyAddr, auth, &net.Dialer{Timeout: defaultDialTimeout})
+	dialer, err := xproxy.SOCKS5("tcp", proxyAddr, auth, &net.Dialer{Timeout: dialTimeoutFromContext(ctx)})
 	if err != nil {
-		return nil, fmt.Errorf("创建 SOCKS5 代理拨号器失败：%w", err)
+		return nil, proxyWrapError("proxy.backend.error.socks5_dialer_failed", map[string]any{"detail": err.Error()}, err)
 	}
 
 	type result struct {
@@ -280,19 +303,61 @@ func dialSOCKS5(ctx context.Context, cfg connection.ProxyConfig, network, addres
 		return nil, ctx.Err()
 	case r := <-ch:
 		if r.err != nil {
-			return nil, fmt.Errorf("SOCKS5 代理连接失败：%w", r.err)
+			return nil, proxyWrapError("proxy.backend.error.socks5_connect_failed", map[string]any{"detail": r.err.Error()}, r.err)
 		}
 		return r.conn, nil
 	}
 }
 
+func contextErrorForProxyIO(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if _, ok := ctx.Deadline(); !ok {
+		return nil
+	}
+	// A socket deadline copied from ctx can fire just before ctx.Err becomes visible.
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 func dialHTTPConnect(ctx context.Context, cfg connection.ProxyConfig, address string) (net.Conn, error) {
 	proxyAddr := net.JoinHostPort(cfg.Host, fmt.Sprintf("%d", cfg.Port))
-	dialer := &net.Dialer{Timeout: defaultDialTimeout}
+	dialer := &net.Dialer{Timeout: dialTimeoutFromContext(ctx)}
 	conn, err := dialer.DialContext(ctx, "tcp", proxyAddr)
 	if err != nil {
-		return nil, fmt.Errorf("连接 HTTP 代理失败：%w", err)
+		return nil, proxyWrapError("proxy.backend.error.http_connect_failed", map[string]any{"detail": err.Error()}, err)
 	}
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := conn.SetDeadline(deadline); err != nil {
+			_ = conn.Close()
+			return nil, proxyWrapError("proxy.backend.error.http_connect_failed", map[string]any{"detail": err.Error()}, err)
+		}
+	}
+
+	stopContextWatch := make(chan struct{})
+	contextWatchDone := make(chan struct{})
+	go func() {
+		defer close(contextWatchDone)
+		select {
+		case <-ctx.Done():
+			// Closing is required for cancellation without a deadline and
+			// immediately unblocks both CONNECT writes and response reads.
+			_ = conn.Close()
+		case <-stopContextWatch:
+		}
+	}()
+	var stopContextWatchOnce sync.Once
+	stopWatchingContext := func() {
+		stopContextWatchOnce.Do(func() {
+			close(stopContextWatch)
+			<-contextWatchDone
+		})
+	}
+	defer stopWatchingContext()
 
 	connectReq := &http.Request{
 		Method: http.MethodConnect,
@@ -305,26 +370,57 @@ func dialHTTPConnect(ctx context.Context, cfg connection.ProxyConfig, address st
 		connectReq.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(raw)))
 	}
 	if err := connectReq.Write(conn); err != nil {
+		stopWatchingContext()
 		_ = conn.Close()
-		return nil, fmt.Errorf("发送 HTTP CONNECT 请求失败：%w", err)
+		if ctxErr := contextErrorForProxyIO(ctx, err); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, proxyWrapError("proxy.backend.error.http_connect_write_failed", map[string]any{"detail": err.Error()}, err)
 	}
 
 	reader := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(reader, connectReq)
 	if err != nil {
+		stopWatchingContext()
 		_ = conn.Close()
-		return nil, fmt.Errorf("读取 HTTP CONNECT 响应失败：%w", err)
+		if ctxErr := contextErrorForProxyIO(ctx, err); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, proxyWrapError("proxy.backend.error.http_connect_read_failed", map[string]any{"detail": err.Error()}, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		stopWatchingContext()
 		_ = conn.Close()
-		return nil, fmt.Errorf("HTTP 代理 CONNECT 失败：%s", strings.TrimSpace(resp.Status))
+		return nil, proxyTextError("proxy.backend.error.http_connect_status_failed", map[string]any{"status": strings.TrimSpace(resp.Status)})
+	}
+	stopWatchingContext()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		_ = conn.Close()
+		return nil, ctxErr
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		_ = conn.Close()
+		return nil, proxyWrapError("proxy.backend.error.http_connect_failed", map[string]any{"detail": err.Error()}, err)
 	}
 
 	if reader.Buffered() == 0 {
 		return conn, nil
 	}
 	return &bufferedConn{Conn: conn, reader: reader}, nil
+}
+
+func dialTimeoutFromContext(ctx context.Context) time.Duration {
+	if ctx != nil {
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining := time.Until(deadline)
+			if remaining > 0 {
+				return remaining
+			}
+			return time.Nanosecond
+		}
+	}
+	return defaultDialTimeout
 }
 
 type bufferedConn struct {

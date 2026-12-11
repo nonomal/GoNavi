@@ -1,10 +1,12 @@
 package aiservice
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 
 	"GoNavi-Wails/internal/ai"
+	"GoNavi-Wails/shared/i18n"
 )
 
 func TestDefaultStaticModelsForProvider_DoesNotReturnBailianStaticModels(t *testing.T) {
@@ -14,6 +16,38 @@ func TestDefaultStaticModelsForProvider_DoesNotReturnBailianStaticModels(t *test
 	})
 	if len(models) != 0 {
 		t.Fatalf("expected Bailian provider to rely on remote model list, got %v", models)
+	}
+}
+
+func TestNormalizeProviderConfig_EndpointGuideQwenRoutes(t *testing.T) {
+	tests := []struct {
+		name          string
+		baseURL       string
+		wantType      string
+		wantAPIFormat string
+		wantBaseURL   string
+	}{
+		{
+			name: "Bailian compatible Chat stays a direct API", baseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+			wantType: "openai", wantAPIFormat: "openai", wantBaseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+		},
+		{
+			name: "Coding Plan legacy Chat URL uses the CLI proxy", baseURL: "https://coding.dashscope.aliyuncs.com/v1",
+			wantType: "custom", wantAPIFormat: "claude-cli", wantBaseURL: "https://coding.dashscope.aliyuncs.com/apps/anthropic",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			config := normalizeProviderConfig(ai.ProviderConfig{
+				Type: "openai", APIFormat: "openai", BaseURL: test.baseURL, Model: "chosen-model",
+			})
+			if config.Type != test.wantType || config.APIFormat != test.wantAPIFormat || config.BaseURL != test.wantBaseURL {
+				t.Fatalf("unexpected endpoint route: type=%s format=%s url=%s", config.Type, config.APIFormat, config.BaseURL)
+			}
+			if config.Model != "chosen-model" {
+				t.Fatalf("endpoint normalization changed the selected model: %q", config.Model)
+			}
+		})
 	}
 }
 
@@ -90,7 +124,7 @@ func TestResolveModelsURL_UsesDashScopeCompatibleModelsEndpointForBailianAnthrop
 
 func TestAIListModels_ReturnsStaticModelsForDashScopeCodingPlanWithoutRemoteFetch(t *testing.T) {
 	originalFetchModelsFunc := fetchModelsFunc
-	fetchModelsFunc = func(config ai.ProviderConfig) ([]string, error) {
+	fetchModelsFunc = func(config ai.ProviderConfig, localizer *i18n.Localizer) ([]string, error) {
 		t.Fatalf("expected Coding Plan model list to stay static and skip remote fetch, got config %#v", config)
 		return nil, nil
 	}
@@ -153,5 +187,32 @@ func TestAITestProvider_UsesClaudeCLIHealthCheckForDashScopeCodingPlan(t *testin
 	}
 	if received.Model != "qwen3.5-plus" {
 		t.Fatalf("expected Coding Plan test to default probe model to qwen3.5-plus, got %q", received.Model)
+	}
+}
+
+func TestAITestProviderUsesCurrentLanguageForFailureMessage(t *testing.T) {
+	originalClaudeCLIHealthCheckFunc := claudeCLIHealthCheckFunc
+	defer func() {
+		claudeCLIHealthCheckFunc = originalClaudeCLIHealthCheckFunc
+	}()
+
+	claudeCLIHealthCheckFunc = func(config ai.ProviderConfig) error {
+		return errors.New("raw upstream error")
+	}
+
+	service := NewService()
+	service.AISetLanguage("en-US")
+
+	result := service.AITestProvider(ai.ProviderConfig{
+		Type:      "custom",
+		APIFormat: "claude-cli",
+		BaseURL:   "https://example.com",
+		APIKey:    "sk-test",
+	})
+	if result["success"] != false {
+		t.Fatalf("expected AITestProvider to fail, got %#v", result)
+	}
+	if result["message"] != "Connection test failed: raw upstream error" {
+		t.Fatalf("expected localized failure message with raw detail, got %#v", result["message"])
 	}
 }

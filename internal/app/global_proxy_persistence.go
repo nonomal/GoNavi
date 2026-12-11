@@ -47,50 +47,36 @@ func (a *App) saveGlobalProxy(input connection.SaveGlobalProxyInput) (connection
 	bundle := globalProxySecretBundle{}
 	if strings.TrimSpace(input.Password) != "" {
 		bundle.Password = input.Password
-	} else if existing.HasPassword {
+	} else if existing.HasPassword && !input.ClearPassword {
 		existingBundle, loadErr := a.loadGlobalProxySecretBundle(existing)
 		if loadErr != nil {
 			return connection.GlobalProxyView{}, loadErr
 		}
 		bundle = existingBundle
-		view.SecretRef = existing.SecretRef
-	}
-
-	if !view.Enabled {
-		if strings.TrimSpace(existing.SecretRef) != "" && a.secretStore != nil {
-			if deleteErr := a.secretStore.Delete(existing.SecretRef); deleteErr != nil {
-				return connection.GlobalProxyView{}, deleteErr
-			}
-		}
-		view = connection.GlobalProxyView{Enabled: false}
-		if err := a.persistGlobalProxyView(view); err != nil {
-			return connection.GlobalProxyView{}, err
-		}
-		if _, err := setGlobalProxyConfig(false, connection.ProxyConfig{}); err != nil {
-			return connection.GlobalProxyView{}, err
-		}
-		return view, nil
 	}
 
 	if strings.TrimSpace(bundle.Password) != "" {
-		ref, storeErr := a.storeGlobalProxySecret(view.SecretRef, bundle)
-		if storeErr != nil {
+		if storeErr := a.dailySecretStore().PutGlobalProxy(toDailyGlobalProxyBundle(bundle)); storeErr != nil {
 			return connection.GlobalProxyView{}, storeErr
 		}
-		view.SecretRef = ref
 		view.HasPassword = true
 	} else {
-		if strings.TrimSpace(existing.SecretRef) != "" && a.secretStore != nil {
-			if deleteErr := a.secretStore.Delete(existing.SecretRef); deleteErr != nil {
-				return connection.GlobalProxyView{}, deleteErr
-			}
+		if deleteErr := a.dailySecretStore().DeleteGlobalProxy(); deleteErr != nil {
+			return connection.GlobalProxyView{}, deleteErr
 		}
-		view.SecretRef = ""
 		view.HasPassword = false
 	}
+	view.SecretRef = ""
+	view.Password = ""
 
 	if err := a.persistGlobalProxyView(view); err != nil {
 		return connection.GlobalProxyView{}, err
+	}
+	if !view.Enabled {
+		if _, err := setGlobalProxyConfig(false, connection.ProxyConfig{}); err != nil {
+			return connection.GlobalProxyView{}, err
+		}
+		return sanitizeGlobalProxyView(view), nil
 	}
 	if _, err := setGlobalProxyConfig(true, connection.ProxyConfig{
 		Type:     view.Type,
@@ -101,8 +87,7 @@ func (a *App) saveGlobalProxy(input connection.SaveGlobalProxyInput) (connection
 	}); err != nil {
 		return connection.GlobalProxyView{}, err
 	}
-	view.Password = ""
-	return view, nil
+	return sanitizeGlobalProxyView(view), nil
 }
 
 func (a *App) persistGlobalProxyView(view connection.GlobalProxyView) error {
@@ -129,9 +114,46 @@ func (a *App) loadStoredGlobalProxyView() (connection.GlobalProxyView, error) {
 }
 
 func (a *App) loadGlobalProxySecretBundle(view connection.GlobalProxyView) (globalProxySecretBundle, error) {
+	inline := extractGlobalProxySecretBundle(view)
+	if strings.TrimSpace(inline.Password) != "" {
+		return inline, nil
+	}
 	if !view.HasPassword {
 		return globalProxySecretBundle{}, nil
 	}
+	bundle, ok, err := a.dailySecretStore().GetGlobalProxy()
+	if err != nil {
+		return globalProxySecretBundle{}, err
+	}
+	if ok {
+		return fromDailyGlobalProxyBundle(bundle), nil
+	}
+	return globalProxySecretBundle{}, os.ErrNotExist
+}
+
+func (a *App) resolveStoredGlobalProxyRuntimeConfig(view connection.GlobalProxyView) (connection.ProxyConfig, error) {
+	proxyConfig := connection.ProxyConfig{
+		Type: view.Type,
+		Host: view.Host,
+		Port: view.Port,
+		User: view.User,
+	}
+	if !view.HasPassword {
+		return proxyConfig, nil
+	}
+	bundle, err := a.loadGlobalProxySecretBundle(view)
+	if err != nil {
+		if os.IsNotExist(err) {
+			logger.Warnf("全局代理标记了已保存密码，但密文不存在，将尝试按无认证代理恢复")
+			return proxyConfig, nil
+		}
+		return connection.ProxyConfig{}, err
+	}
+	proxyConfig.Password = bundle.Password
+	return proxyConfig, nil
+}
+
+func (a *App) loadGlobalProxySecretBundleFromStore(view connection.GlobalProxyView) (globalProxySecretBundle, error) {
 	if a.secretStore == nil {
 		return globalProxySecretBundle{}, fmt.Errorf("secret store unavailable")
 	}
@@ -187,20 +209,17 @@ func (a *App) loadPersistedGlobalProxy() {
 		}
 		return
 	}
-
-	proxyConfig := connection.ProxyConfig{
-		Type: view.Type,
-		Host: view.Host,
-		Port: view.Port,
-		User: view.User,
-	}
-	if view.HasPassword {
-		bundle, loadErr := a.loadGlobalProxySecretBundle(view)
-		if loadErr != nil {
-			logger.Error(loadErr, "加载全局代理密码失败")
-			return
+	if !view.Enabled {
+		if _, err := setGlobalProxyConfig(false, connection.ProxyConfig{}); err != nil {
+			logger.Error(err, "恢复全局代理关闭状态失败")
 		}
-		proxyConfig.Password = bundle.Password
+		return
+	}
+
+	proxyConfig, err := a.resolveStoredGlobalProxyRuntimeConfig(view)
+	if err != nil {
+		logger.Error(err, "加载全局代理密码失败")
+		return
 	}
 	if _, err := setGlobalProxyConfig(view.Enabled, proxyConfig); err != nil {
 		logger.Error(err, "恢复全局代理配置失败")

@@ -4,20 +4,635 @@ on:
   push:
     branches:
       - dev
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
+  # 新推送立即取消尚未完成的旧 dev 构建，避免连续提交排队等待数十分钟。
+  # 取消只影响「构建」：发布阶段已拆到 dev-publish.yml，由它自己按
+  # gonavi-download-publication 串行化，不会被新提交掐断——否则「先删旧
+  # dev-latest 再建新的」之间一旦被取消，dev-latest 会整个消失。
   cancel-in-progress: true
 
 permissions:
   contents: write
 
+# proxy.golang.org 会间歇性在下载中途返回 HTTP/2 INTERNAL_ERROR
+# （stream error: stream ID N; INTERNAL_ERROR），表现为 go mod download 随机失败
+# 并让整条构建挂掉。关掉 HTTP/2 客户端走 HTTP/1.1 可以稳定重试。
+# 放到 workflow 级：frontend/cli/build/win7 等每个 job 都会下依赖，
+# 只给 driver_revision_maps 加会让其它 job 继续踩同一个坑。
 env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  GODEBUG: http2client=0
 
 jobs:
+  release_contracts:
+    name: Test release asset contracts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Install 7-Zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 驱动总包是 LZMA2 固实 7z（tools/driver_bundle_7z.py），打包、补齐与其测试都依赖 7z 命令行。
+          if ! command -v 7zz >/dev/null 2>&1 && ! command -v 7z >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq 7zip || sudo apt-get install -y -qq p7zip-full
+          fi
+          echo "Using 7-Zip: $(command -v 7zz || command -v 7z)"
+
+      - name: Resolve Go bin path
+        id: go_bin
+        shell: bash
+        run: echo "path=$(go env GOPATH)/bin" >> "$GITHUB_OUTPUT"
+
+      - name: Cache release contract tools
+        uses: actions/cache@v5
+        with:
+          path: ${{ steps.go_bin.outputs.path }}
+          key: ${{ runner.os }}-${{ runner.arch }}-actionlint-v1.7.12
+
+      - name: Test release asset contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          go_bin="${{ steps.go_bin.outputs.path }}"
+          mkdir -p "$go_bin"
+          export PATH="$go_bin:$PATH"
+          if ! command -v actionlint >/dev/null 2>&1; then
+            go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          fi
+          actionlint -shellcheck= -pyflakes= \
+            .github/workflows/release.yml \
+            .github/workflows/dev-build.yml \
+            .github/workflows/dev-publish.yml \
+            .github/workflows/publish-release.yml
+          bash tools/detect-changed-driver-agents.test.sh
+          bash tools/generate-driver-agent-revisions.test.sh
+          bash tools/verify-driver-revision-contract.test.sh
+          python3 tools/generate-driver-release-manifest.test.py
+          python3 tools/generate-update-latest-manifest.test.py
+          python3 tools/validate-gui-update-manifest.test.py
+          python3 tools/prepare-vps-release-payload.test.py
+          python3 tools/edge-release-transaction.test.py
+          python3 tools/edge-release-retention.test.py
+          python3 tools/edge-pull-from-origin.test.py
+          python3 tools/download-mirror-config.test.py
+          python3 tools/package-driver-release-assets.test.py
+          python3 tools/complete-driver-release-assets.test.py
+          python3 tools/verify-driver-agent-fingerprints.test.py
+          python3 tools/cli-release-assets.test.py
+          python3 tools/npm-cli-wrapper.test.py
+          python3 tools/validate-npm-cli-package-version.test.py
+          python3 tools/generate-winget-cli-manifest.test.py
+          python3 tools/legal-release-assets.test.py
+          python3 tools/windows-release-artifacts.test.py
+          python3 tools/macos-file-associations.test.py
+          python3 tools/generate-release-notes.test.py
+          python3 tools/render-release-downloads.test.py
+          python3 tools/windows-win7-release.test.py
+          python3 tools/upload-github-release-assets.test.py
+          python3 tools/prune-ghcr-dev-snapshots.test.py
+
+  frontend:
+    name: Build frontend
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Setup Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Cache frontend node_modules
+        uses: actions/cache@v5
+        with:
+          path: frontend/node_modules
+          key: ${{ runner.os }}-node20-frontend-${{ hashFiles('frontend/package-lock.json', 'frontend/patches/*.patch') }}
+
+      - name: Resolve Go bin path
+        id: go_bin
+        shell: bash
+        run: echo "path=$(go env GOPATH)/bin" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Wails CLIs
+        uses: actions/cache@v5
+        with:
+          path: ${{ steps.go_bin.outputs.path }}
+          key: ${{ runner.os }}-${{ runner.arch }}-wails-v2.15.0-v3.1.0-${{ hashFiles('scripts/install-wails3-cli.sh') }}
+
+      - name: Install Wails CLIs
+        shell: bash
+        run: |
+          set -euo pipefail
+          go_bin="${{ steps.go_bin.outputs.path }}"
+          mkdir -p "$go_bin"
+          export PATH="$go_bin:$PATH"
+          if ! command -v wails >/dev/null 2>&1; then
+            go install -v github.com/wailsapp/wails/v2/cmd/wails@v2.15.0
+          fi
+          if ! command -v wails3 >/dev/null 2>&1; then
+            bash scripts/install-wails3-cli.sh
+          fi
+          echo "$go_bin" >> "$GITHUB_PATH"
+
+      - name: Build frontend dist
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p frontend/dist
+          printf '<!doctype html><title>GoNavi</title>\n' > frontend/dist/index.html
+          cp tools/stub-dist.tar.br frontend/dist.tar.br
+          wails generate module
+          node frontend/scripts/wails-frontend-install.mjs
+          npm --prefix frontend run build
+          test -s frontend/dist.tar.br
+
+      - name: Test frontend virtual scrolling
+        run: npm --prefix frontend test -- src/components/dataGridVirtualScroll.test.ts src/components/virtualListNativeScroll.test.tsx src/components/DataGrid.layout.test.tsx
+
+      - name: Pack frontend dist
+        shell: bash
+        run: |
+          test -s frontend/dist.tar.br
+          # 注意 GNU tar 的 -C 是叠加语义,拆成两条命令避免相对路径踩坑
+          tar -cf frontend-dist.tar -C frontend/dist .
+          tar -rf frontend-dist.tar -C frontend dist.tar.br
+
+      - name: Upload frontend dist
+        uses: actions/upload-artifact@v6
+        with:
+          name: frontend-dist
+          path: frontend-dist.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  driver_agents:
+    name: Detect changed driver agents
+    needs: driver_revision_maps
+    runs-on: ubuntu-latest
+    outputs:
+      drivers: ${{ steps.detect.outputs.drivers }}
+      drivers_darwin_amd64: ${{ steps.detect.outputs.drivers_darwin_amd64 }}
+      drivers_darwin_arm64: ${{ steps.detect.outputs.drivers_darwin_arm64 }}
+      drivers_windows_amd64: ${{ steps.detect.outputs.drivers_windows_amd64 }}
+      drivers_windows_arm64: ${{ steps.detect.outputs.drivers_windows_arm64 }}
+      drivers_linux_amd64: ${{ steps.detect.outputs.drivers_linux_amd64 }}
+      drivers_linux_arm64: ${{ steps.detect.outputs.drivers_linux_arm64 }}
+      has_changes: ${{ steps.detect.outputs.has_changes }}
+      release_source: ${{ steps.detect.outputs.release_source }}
+      compare_base: ${{ steps.detect.outputs.compare_base }}
+      force_global_driver_builds: ${{ steps.detect.outputs.force_global_driver_builds }}
+      source_commit: ${{ steps.published_source.outputs.source_commit }}
+      has_manifest: ${{ steps.published_source.outputs.has_manifest }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      - name: Download canonical driver revision maps
+        uses: actions/download-artifact@v7
+        with:
+          pattern: dev-canonical-driver-revision-map-*
+          path: ${{ runner.temp }}/canonical-revision-maps
+
+      - name: Resolve published driver release source
+        id: published_source
+        env:
+          DRIVER_RELEASE_TOKEN: ${{ secrets.DRIVER_RELEASE_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest_path="$RUNNER_TEMP/published-driver-manifest.json"
+          SOURCE_COMMIT="$(python3 tools/resolve-driver-release-source.py --repo Syngnat/GoNavi-DriverAgents --tag dev-latest --manifest-output "$manifest_path")"
+          echo "source_commit=${SOURCE_COMMIT}" >> "$GITHUB_OUTPUT"
+          if [[ -s "$manifest_path" ]]; then
+            echo "has_manifest=true" >> "$GITHUB_OUTPUT"
+            echo "🧭 Published dev driver release exposes revision manifest"
+          else
+            echo "has_manifest=false" >> "$GITHUB_OUTPUT"
+            echo "🧭 Published dev driver release has no revision manifest"
+          fi
+          if [[ -n "$SOURCE_COMMIT" && -s "$manifest_path" ]]; then
+            if bash ./tools/validate-driver-release-manifest.sh --commit "$SOURCE_COMMIT" --manifest "$manifest_path"; then
+              if python3 tools/validate-driver-release-assets.py --repo Syngnat/GoNavi-DriverAgents --tag dev-latest; then
+                echo "manifest_valid=true" >> "$GITHUB_OUTPUT"
+                echo "🧭 Published dev driver release manifest and actual assets are consistent with its source commit"
+              else
+                echo "manifest_valid=false" >> "$GITHUB_OUTPUT"
+                echo "⚠️ Published dev driver release assets do not match manifest; forcing full rebuild"
+              fi
+            else
+              echo "manifest_valid=false" >> "$GITHUB_OUTPUT"
+              echo "⚠️ Published dev driver release manifest is stale; forcing full rebuild"
+            fi
+          else
+            echo "manifest_valid=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ -n "$SOURCE_COMMIT" ]]; then
+            echo "🧭 Last published dev driver release source commit: $SOURCE_COMMIT"
+          else
+            echo "🧭 Unable to resolve published dev driver release source commit; fallback to push diff base"
+          fi
+
+      - name: Detect changed driver agents
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          merge_csv() {
+            local current="$1"
+            local incoming="$2"
+            local merged="$current"
+            local seen=",${current},"
+            local item
+            IFS=',' read -r -a items <<< "$incoming"
+            for item in "${items[@]}"; do
+              item="$(printf '%s' "$item" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+              if [[ -z "$item" ]]; then
+                continue
+              fi
+              if [[ "$seen" == *",$item,"* ]]; then
+                continue
+              fi
+              if [[ -n "$merged" ]]; then
+                merged="${merged},${item}"
+              else
+                merged="$item"
+              fi
+              seen="${seen}${item},"
+            done
+            printf '%s\n' "$merged"
+          }
+
+          platform_output_key() {
+            case "$1" in
+              darwin/amd64) echo "darwin_amd64" ;;
+              darwin/arm64) echo "darwin_arm64" ;;
+              windows/amd64) echo "windows_amd64" ;;
+              windows/arm64) echo "windows_arm64" ;;
+              linux/amd64) echo "linux_amd64" ;;
+              linux/arm64) echo "linux_arm64" ;;
+              *)
+                echo "unknown platform: $1" >&2
+                return 1
+                ;;
+            esac
+          }
+
+          BASE_REF="${{ steps.published_source.outputs.source_commit }}"
+          HAS_MANIFEST="${{ steps.published_source.outputs.has_manifest }}"
+          MANIFEST_VALID="${{ steps.published_source.outputs.manifest_valid }}"
+          if [[ "$HAS_MANIFEST" != "true" ]]; then
+            echo "⚠️ Published driver release lacks revision manifest; forcing full rebuild to self-heal old assets"
+            BASE_REF="all"
+          elif [[ "$MANIFEST_VALID" != "true" ]]; then
+            echo "⚠️ Published driver release manifest is stale; forcing full rebuild to self-heal old assets"
+            BASE_REF="all"
+          fi
+          if [[ -n "$BASE_REF" ]]; then
+            if git rev-parse --verify "${BASE_REF}^{commit}" >/dev/null 2>&1 && git merge-base --is-ancestor "$BASE_REF" "$GITHUB_SHA"; then
+              echo "🧭 Using last published driver release source commit as detection base: $BASE_REF"
+            else
+              echo "⚠️ Published driver release source commit is unavailable or not an ancestor of $GITHUB_SHA: $BASE_REF"
+              BASE_REF=""
+            fi
+          fi
+
+          if [[ -z "$BASE_REF" ]]; then
+            echo "⚠️ Falling back to full driver rebuild because published driver release source commit is unavailable"
+            BASE_REF="all"
+          fi
+          echo "🧭 Final driver detection base: $BASE_REF"
+          FORCE_GLOBAL_DRIVER_BUILDS="$(bash ./tools/should-force-global-driver-builds.sh --base "$BASE_REF" --head "$GITHUB_SHA")"
+          DRIVERS="$(bash ./tools/detect-changed-driver-agents.sh --base "$BASE_REF" --head "$GITHUB_SHA")"
+          PLATFORM_OUTPUTS=()
+          PLATFORM_DIFF_FAILED=false
+          if [[ "$BASE_REF" != "all" && "$FORCE_GLOBAL_DRIVER_BUILDS" != "true" ]]; then
+            non_driver_fast_path=false
+            if [[ -z "$DRIVERS" ]]; then
+              non_driver_file_count=0
+              only_non_driver_files=true
+              while IFS= read -r changed_file; do
+                [[ -n "$changed_file" ]] || continue
+                non_driver_file_count=$((non_driver_file_count + 1))
+                case "$changed_file" in
+                  frontend/*|docs/*|deploy/*|*.md|LICENSE*|NOTICE*|.github/ISSUE_TEMPLATE/*|.github/workflows/pr-review.yml|.github/workflows/docker-images.yml|.github/workflows/deploy-download-dispatcher.yml|.github/workflows/issue-*.yml|.github/workflows/star-history.yml)
+                    ;;
+                  *)
+                    only_non_driver_files=false
+                    break
+                    ;;
+                esac
+              done < <(git diff --name-only "$BASE_REF" "$GITHUB_SHA")
+              if [[ "$only_non_driver_files" == "true" ]]; then
+                non_driver_fast_path=true
+                if [[ "$non_driver_file_count" -eq 0 ]]; then
+                  echo "🧭 BASE 与 HEAD 无文件差异，跳过 6 平台 revision 差异重算"
+                else
+                  echo "🧭 仅非驱动相关文件变更（${non_driver_file_count} 项），跳过 6 平台 revision 差异重算"
+                fi
+              fi
+            fi
+
+            if [[ "$non_driver_fast_path" != "true" ]]; then
+              REVISION_DRIVERS=""
+              MANIFEST_FILE="$RUNNER_TEMP/published-driver-manifest.json"
+              for BATCH in "darwin/amd64 darwin/arm64 linux/amd64" "linux/arm64 windows/amd64 windows/arm64"; do
+                declare -A BATCH_PIDS=()
+                declare -A BATCH_OUTS=()
+                for PLATFORM in $BATCH; do
+                  PLATFORM_KEY="$(platform_output_key "$PLATFORM")"
+                  PLATFORM_ARTIFACT_KEY="${PLATFORM//\//-}"
+                  HEAD_REV_FILE="$RUNNER_TEMP/canonical-revision-maps/dev-canonical-driver-revision-map-${PLATFORM_ARTIFACT_KEY}/driver_agent_revisions_gen.go"
+                  OUT_FILE="$RUNNER_TEMP/rev-diff-${PLATFORM_KEY}.out"
+                  rm -f "$OUT_FILE"
+                  DIFF_ARGS=(bash ./tools/diff-driver-agent-revisions.sh --base "$BASE_REF" --head "$GITHUB_SHA" --platform "$PLATFORM")
+                  if [[ -n "$DRIVERS" ]]; then
+                    DIFF_ARGS+=(--drivers "$DRIVERS")
+                  fi
+                  if [[ -s "$MANIFEST_FILE" ]]; then
+                    DIFF_ARGS+=(--base-manifest "$MANIFEST_FILE")
+                  fi
+                  if [[ -s "$HEAD_REV_FILE" ]]; then
+                    DIFF_ARGS+=(--head-revisions "$HEAD_REV_FILE")
+                  fi
+                  "${DIFF_ARGS[@]}" >"$OUT_FILE" &
+                  BATCH_PIDS["$PLATFORM"]=$!
+                  BATCH_OUTS["$PLATFORM"]="$OUT_FILE"
+                done
+                for PLATFORM in $BATCH; do
+                  PLATFORM_KEY="$(platform_output_key "$PLATFORM")"
+                  if ! wait "${BATCH_PIDS[$PLATFORM]}"; then
+                    for OTHER_PLATFORM in $BATCH; do
+                      if [[ "$OTHER_PLATFORM" != "$PLATFORM" ]]; then
+                        wait "${BATCH_PIDS[$OTHER_PLATFORM]}" >/dev/null 2>&1 || true
+                      fi
+                    done
+                    echo "⚠️ 平台 revision 差异对比失败（${PLATFORM}），保守回退为全量驱动重建"
+                    DRIVERS="$(bash ./tools/detect-changed-driver-agents.sh --base all --head "$GITHUB_SHA")"
+                    REVISION_DRIVERS=""
+                    PLATFORM_DIFF_FAILED=true
+                    PLATFORM_OUTPUTS=()
+                    break
+                  fi
+                  PLATFORM_DRIVERS="$(cat "${BATCH_OUTS[$PLATFORM]}")"
+                  PLATFORM_OUTPUTS+=("drivers_${PLATFORM_KEY}=${PLATFORM_DRIVERS}")
+                  REVISION_DRIVERS="$(merge_csv "$REVISION_DRIVERS" "$PLATFORM_DRIVERS")"
+                done
+                unset BATCH_PIDS BATCH_OUTS
+                if [[ "$PLATFORM_DIFF_FAILED" == "true" ]]; then
+                  break
+                fi
+              done
+              if [[ "$PLATFORM_DIFF_FAILED" == "false" && -n "$REVISION_DRIVERS" ]]; then
+                echo "🧭 Revision diff union drivers: $REVISION_DRIVERS"
+                DRIVERS="$(merge_csv "$DRIVERS" "$REVISION_DRIVERS")"
+              fi
+            fi
+          fi
+          if [[ "$BASE_REF" == "all" || "$FORCE_GLOBAL_DRIVER_BUILDS" == "true" || "$PLATFORM_DIFF_FAILED" == "true" ]]; then
+            PLATFORM_OUTPUTS=()
+            for PLATFORM in darwin/amd64 darwin/arm64 windows/amd64 windows/arm64 linux/amd64 linux/arm64; do
+              PLATFORM_KEY="$(platform_output_key "$PLATFORM")"
+              PLATFORM_OUTPUTS+=("drivers_${PLATFORM_KEY}=${DRIVERS}")
+            done
+          elif [[ ${#PLATFORM_OUTPUTS[@]} -eq 0 ]]; then
+            for PLATFORM in darwin/amd64 darwin/arm64 windows/amd64 windows/arm64 linux/amd64 linux/arm64; do
+              PLATFORM_KEY="$(platform_output_key "$PLATFORM")"
+              PLATFORM_OUTPUTS+=("drivers_${PLATFORM_KEY}=")
+            done
+          fi
+
+          echo "drivers=${DRIVERS}" >> "$GITHUB_OUTPUT"
+          echo "compare_base=${BASE_REF}" >> "$GITHUB_OUTPUT"
+          echo "force_global_driver_builds=${FORCE_GLOBAL_DRIVER_BUILDS}" >> "$GITHUB_OUTPUT"
+          for OUTPUT_LINE in "${PLATFORM_OUTPUTS[@]}"; do
+            echo "$OUTPUT_LINE" >> "$GITHUB_OUTPUT"
+          done
+          if [ -n "$DRIVERS" ]; then
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+            echo "🧭 Changed driver agents: $DRIVERS"
+          else
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            echo "🧭 No driver-agent changes detected"
+          fi
+          if [[ "$FORCE_GLOBAL_DRIVER_BUILDS" == "true" ]]; then
+            echo "🧭 Driver build/release plumbing changed; preserve global driver rebuild set on every platform"
+          fi
+          echo "release_source=dev-latest" >> "$GITHUB_OUTPUT"
+          # 发布阶段已拆到 dev-publish.yml：workflow_run 触发的那次运行读不到本 job
+          # 的 outputs，所以把发布决策落成 json 随 artifact 传下去。
+          if [ -n "$DRIVERS" ]; then
+            HAS_CHANGES_JSON=true
+          else
+            HAS_CHANGES_JSON=false
+          fi
+          printf '{\n  "has_changes": %s,\n  "release_source": "dev-latest",\n  "force_global_driver_builds": %s\n}\n' \
+            "$HAS_CHANGES_JSON" "$FORCE_GLOBAL_DRIVER_BUILDS" \
+            > "$RUNNER_TEMP/dev-publish-context.json"
+          echo "🧾 dev publish context:"
+          cat "$RUNNER_TEMP/dev-publish-context.json"
+
+      - name: Upload dev publish context
+        uses: actions/upload-artifact@v6
+        with:
+          name: dev-publish-context
+          path: ${{ runner.temp }}/dev-publish-context.json
+          if-no-files-found: error
+          retention-days: 1
+
+  driver_revision_maps:
+    name: Generate canonical driver revision map ${{ matrix.goos }}/${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: darwin
+            goarch: amd64
+            artifact_key: darwin-amd64
+          - goos: darwin
+            goarch: arm64
+            artifact_key: darwin-arm64
+          - goos: linux
+            goarch: amd64
+            artifact_key: linux-amd64
+          - goos: linux
+            goarch: arm64
+            artifact_key: linux-arm64
+          - goos: windows
+            goarch: amd64
+            artifact_key: windows-amd64
+          - goos: windows
+            goarch: arm64
+            artifact_key: windows-arm64
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Generate canonical driver revision map
+        shell: bash
+        env:
+          # proxy.golang.org has been returning HTTP/2 INTERNAL_ERROR mid-download.
+          GODEBUG: http2client=0
+        run: |
+          set -euo pipefail
+          ./tools/generate-driver-agent-revisions.sh --platform "${{ matrix.goos }}/${{ matrix.goarch }}"
+          test -s internal/db/driver_agent_revisions_gen.go
+
+      - name: Upload canonical driver revision map
+        uses: actions/upload-artifact@v6
+        with:
+          name: dev-canonical-driver-revision-map-${{ matrix.artifact_key }}
+          path: internal/db/driver_agent_revisions_gen.go
+          if-no-files-found: error
+          retention-days: 1
+
+  cli:
+    name: Build dev CLI ${{ matrix.goos }}/${{ matrix.goarch }}
+    needs: driver_revision_maps
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: darwin
+            goarch: amd64
+            extension: tar.gz
+            binary: gonavi
+          - goos: darwin
+            goarch: arm64
+            extension: tar.gz
+            binary: gonavi
+          - goos: linux
+            goarch: amd64
+            extension: tar.gz
+            binary: gonavi
+          - goos: linux
+            goarch: arm64
+            extension: tar.gz
+            binary: gonavi
+          - goos: windows
+            goarch: amd64
+            extension: zip
+            binary: gonavi.exe
+          - goos: windows
+            goarch: arm64
+            extension: zip
+            binary: gonavi.exe
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Download canonical driver revision map
+        uses: actions/download-artifact@v7
+        with:
+          name: dev-canonical-driver-revision-map-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: canonical-driver-revision-map
+
+      - name: Install canonical driver revision map
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s canonical-driver-revision-map/driver_agent_revisions_gen.go
+          install -m 0644 canonical-driver-revision-map/driver_agent_revisions_gen.go internal/db/driver_agent_revisions_gen.go
+
+      - name: Build and package dev CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="dev-${GITHUB_SHA:0:7}"
+          asset="gonavi-cli_${version}_${{ matrix.goos }}_${{ matrix.goarch }}.${{ matrix.extension }}"
+          stage="${RUNNER_TEMP}/gonavi-cli-${{ matrix.goos }}-${{ matrix.goarch }}"
+          mkdir -p "$stage"
+          # catalog.zip 是提交进 git 的派生物，二进制无法参与三方合并；合并后
+          # 漂移会让 Go 侧 T() 返回裸 key。构建前强制重新生成，与 wails 的
+          # preBuildHook 保持同一策略。
+          go generate ./shared/i18n
+          ./tools/write-driver-revision-contract.sh --role cli \
+            --platform "${{ matrix.goos }}/${{ matrix.goarch }}" \
+            --output-dir driver-revision-contract
+          CGO_ENABLED=0 GOOS="${{ matrix.goos }}" GOARCH="${{ matrix.goarch }}" \
+            go build -trimpath -ldflags="-s -w -X GoNavi-Wails/internal/cli.Version=${version}" \
+            -o "$stage/${{ matrix.binary }}" ./cmd/gonavi
+          install -m 0644 LICENSE NOTICE "$stage/"
+          if [[ "${{ matrix.extension }}" == "zip" ]]; then
+            (cd "$stage" && zip -q -X "${GITHUB_WORKSPACE}/${asset}" "${{ matrix.binary }}" LICENSE NOTICE)
+          else
+            tar -C "$stage" -czf "$asset" "${{ matrix.binary }}" LICENSE NOTICE
+          fi
+          test -s "$asset"
+          expected_entries="$(printf '%s\n' "${{ matrix.binary }}" LICENSE NOTICE | sort)"
+          if [[ "${{ matrix.extension }}" == "zip" ]]; then
+            actual_entries="$(python3 -c "import zipfile,sys; print(chr(10).join(sorted(zipfile.ZipFile(sys.argv[1]).namelist())))" "$asset")"
+          else
+            actual_entries="$(tar -tzf "$asset" | sed 's#^\./##' | sort)"
+          fi
+          if [[ "$actual_entries" != "$expected_entries" ]]; then
+            echo "CLI archive contents are invalid for $asset" >&2
+            printf 'expected:\n%s\nactual:\n%s\n' "$expected_entries" "$actual_entries" >&2
+            exit 1
+          fi
+
+      - name: Upload dev CLI artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: dev-cli-artifact-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: gonavi-cli_*
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload dev CLI driver revision contract
+        uses: actions/upload-artifact@v6
+        with:
+          name: dev-cli-driver-revision-contract-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: driver-revision-contract/*.sha256
+          if-no-files-found: error
+          retention-days: 1
+
   build:
     name: Build ${{ matrix.platform }}
+    needs:
+      - frontend
+      - driver_agents
+      - driver_revision_maps
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -28,8 +643,10 @@ jobs:
             os_name: MacOS
             arch_name: Amd64
             build_name: gonavi-build-darwin-amd64
+            canonical_revision_map: darwin-amd64
             wails_tags: ""
             artifact_suffix: ""
+            driver_revision_variant: ""
             build_optional_agents: true
             linux_webkit: ""
           - os: macos-latest
@@ -37,26 +654,32 @@ jobs:
             os_name: MacOS
             arch_name: Arm64
             build_name: gonavi-build-darwin-arm64
+            canonical_revision_map: darwin-arm64
             wails_tags: ""
             artifact_suffix: ""
+            driver_revision_variant: ""
             build_optional_agents: true
             linux_webkit: ""
-          - os: windows-latest
+          - os: windows-2025-vs2026
             platform: windows/amd64
             os_name: Windows
             arch_name: Amd64
             build_name: gonavi-build-windows-amd64
+            canonical_revision_map: windows-amd64
             wails_tags: ""
             artifact_suffix: ""
+            driver_revision_variant: ""
             build_optional_agents: true
             linux_webkit: ""
-          - os: windows-latest
+          - os: windows-2025-vs2026
             platform: windows/arm64
             os_name: Windows
             arch_name: Arm64
             build_name: gonavi-build-windows-arm64
+            canonical_revision_map: windows-arm64
             wails_tags: ""
             artifact_suffix: ""
+            driver_revision_variant: ""
             build_optional_agents: true
             linux_webkit: ""
           - os: ubuntu-22.04
@@ -64,8 +687,21 @@ jobs:
             os_name: Linux
             arch_name: Amd64
             build_name: gonavi-build-linux-amd64
+            canonical_revision_map: linux-amd64
             wails_tags: ""
             artifact_suffix: ""
+            driver_revision_variant: ""
+            build_optional_agents: true
+            linux_webkit: "4.0"
+          - os: ubuntu-22.04-arm
+            platform: linux/arm64
+            os_name: Linux
+            arch_name: Arm64
+            build_name: gonavi-build-linux-arm64
+            canonical_revision_map: linux-arm64
+            wails_tags: ""
+            artifact_suffix: ""
+            driver_revision_variant: ""
             build_optional_agents: true
             linux_webkit: "4.0"
           - os: ubuntu-24.04
@@ -73,45 +709,84 @@ jobs:
             os_name: Linux
             arch_name: Amd64
             build_name: gonavi-build-linux-amd64-webkit41
+            canonical_revision_map: linux-amd64
             wails_tags: "webkit2_41"
             artifact_suffix: "-WebKit41"
+            driver_revision_variant: "webkit41"
             build_optional_agents: false
             linux_webkit: "4.1"
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
-          go-version: '1.24'
-          check-latest: true
+          go-version-file: 'go.mod'
 
-      - name: Setup Node
-        uses: actions/setup-node@v4
+      - name: Download canonical driver revision map
+        uses: actions/download-artifact@v7
         with:
-          node-version: '20'
+          name: dev-canonical-driver-revision-map-${{ matrix.canonical_revision_map }}
+          path: canonical-driver-revision-map
 
-      - name: Install UPX (Windows)
+      - name: Install canonical driver revision map
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s canonical-driver-revision-map/driver_agent_revisions_gen.go
+          install -m 0644 canonical-driver-revision-map/driver_agent_revisions_gen.go internal/db/driver_agent_revisions_gen.go
+
+      - name: Download frontend dist
+        id: download_frontend_dist
+        continue-on-error: true
+        uses: actions/download-artifact@v7
+        with:
+          name: frontend-dist
+          path: frontend-artifact
+
+      - name: Reset failed frontend dist download
+        if: steps.download_frontend_dist.outcome != 'success'
+        shell: bash
+        run: rm -rf frontend-artifact
+
+      - name: Retry frontend dist download
+        if: steps.download_frontend_dist.outcome != 'success'
+        uses: actions/download-artifact@v7
+        with:
+          name: frontend-dist
+          path: frontend-artifact
+
+      - name: Extract frontend dist
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p frontend/dist
+          test -s frontend-artifact/frontend-dist.tar
+          tar -xf frontend-artifact/frontend-dist.tar -C frontend/dist
+          test -s frontend/dist/index.html
+          # dist.tar.br 与 dist 内容一起打在 tar 里,移到 frontend/ 下供 go:embed
+          mv frontend/dist/dist.tar.br frontend/dist.tar.br
+          test -s frontend/dist.tar.br
+
+      - name: Install WiX Toolset (Windows)
         if: contains(matrix.platform, 'windows')
         shell: pwsh
         run: |
-          $UPX_VERSION = "4.2.4"
-          $url = "https://github.com/upx/upx/releases/download/v${UPX_VERSION}/upx-${UPX_VERSION}-win64.zip"
-          $zipPath = "$env:RUNNER_TEMP\upx.zip"
-          $extractPath = "$env:RUNNER_TEMP\upx"
-          Write-Host "📥 从 GitHub Releases 下载 UPX v${UPX_VERSION} ..."
-          Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
-          Expand-Archive -Path $zipPath -DestinationPath $extractPath -Force
-          $upxDir = Get-ChildItem -Path $extractPath -Directory | Select-Object -First 1
-          "$($upxDir.FullName)" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-          $upxCmd = Join-Path $upxDir.FullName "upx.exe"
-          if (!(Test-Path $upxCmd)) {
-            Write-Error "❌ 未检测到 upx，无法保证 Windows 产物经过压缩"
-            exit 1
+          $wixVersion = "6.0.2"
+          $wixTools = Join-Path $env:RUNNER_TEMP "wix-tools"
+          dotnet tool install wix --tool-path $wixTools --version $wixVersion
+          if ($LASTEXITCODE -ne 0) {
+              throw "WiX Toolset 安装失败，退出码: $LASTEXITCODE"
           }
-          & $upxCmd --version
+          $wixTools | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          $env:PATH = "$wixTools;$env:PATH"
+          wix extension add --global "WixToolset.UI.wixext/$wixVersion"
+          if ($LASTEXITCODE -ne 0) {
+              throw "WiX UI 扩展安装失败，退出码: $LASTEXITCODE"
+          }
+          wix --version
 
       - name: Install Linux Dependencies
         if: contains(matrix.platform, 'linux')
@@ -129,6 +804,12 @@ jobs:
           upx --version
 
           sudo apt-get install -y libfuse2 || sudo apt-get install -y libfuse2t64 || true
+
+          if [ "${{ matrix.arch_name }}" != "Amd64" ]; then
+            echo "⚠️ Linux arm64 暂不生成 AppImage，仅产出 tar.gz"
+            touch /tmp/skip-appimage
+            exit 0
+          fi
 
           LINUXDEPLOY_URL="https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage"
           PLUGIN_URL="https://github.com/linuxdeploy/linuxdeploy-plugin-gtk/releases/download/continuous/linuxdeploy-plugin-gtk-x86_64.AppImage"
@@ -152,12 +833,40 @@ jobs:
             echo "✅ AppImage 工具准备完成"
           fi
 
-      - name: Install Wails
-        run: go install -v github.com/wailsapp/wails/v2/cmd/wails@latest
+      - name: Resolve Go bin path
+        id: go_bin
+        shell: bash
+        run: echo "path=$(go env GOPATH)/bin" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Wails CLIs
+        uses: actions/cache@v5
+        with:
+          path: ${{ steps.go_bin.outputs.path }}
+          key: ${{ runner.os }}-${{ runner.arch }}-wails-v2.15.0-v3.1.0-${{ hashFiles('scripts/install-wails3-cli.sh') }}
+
+      - name: Install Wails CLIs
+        shell: bash
+        run: |
+          set -euo pipefail
+          go_bin="${{ steps.go_bin.outputs.path }}"
+          if command -v cygpath >/dev/null 2>&1; then
+            posix_bin="$(cygpath -u "$go_bin")"
+          else
+            posix_bin="$go_bin"
+          fi
+          mkdir -p "$posix_bin"
+          export PATH="$posix_bin:$PATH"
+          if ! command -v wails >/dev/null 2>&1; then
+            go install -v github.com/wailsapp/wails/v2/cmd/wails@v2.15.0
+          fi
+          if ! command -v wails3 >/dev/null 2>&1; then
+            bash scripts/install-wails3-cli.sh
+          fi
+          echo "$go_bin" >> "$GITHUB_PATH"
 
       - name: Setup MSYS2 Toolchain For DuckDB (Windows AMD64)
         id: msys2_duckdb
-        if: ${{ matrix.build_optional_agents && matrix.platform == 'windows/amd64' }}
+        if: ${{ matrix.platform == 'windows/amd64' }}
         continue-on-error: true
         uses: msys2/setup-msys2@v2
         with:
@@ -165,9 +874,26 @@ jobs:
           update: true
           install: >-
             mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-binutils
+
+      # hosted runner 冷启动时 setup-msys2 偶发失败（首次启动要生成 pacman 密钥环，
+      # update: true 拉包超时或 pacman 锁冲突都会让它 exit 1）。它上面挂了
+      # continue-on-error，失败会一路传到「找不到 UCRT64 编译器」才报错，
+      # 报错点离真因很远。这里补一次显式重试，并留下明确的诊断。
+      - name: Retry MSYS2 Toolchain When First Attempt Failed (Windows AMD64)
+        id: msys2_duckdb_retry
+        if: ${{ matrix.platform == 'windows/amd64' && steps.msys2_duckdb.outcome != 'success' }}
+        continue-on-error: true
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-binutils
 
       - name: Configure DuckDB CGO Toolchain (Windows AMD64)
-        if: ${{ matrix.build_optional_agents && matrix.platform == 'windows/amd64' }}
+        if: ${{ matrix.platform == 'windows/amd64' }}
         shell: pwsh
         run: |
           function Find-MingwBin([string[]]$candidates) {
@@ -185,7 +911,10 @@ jobs:
           }
 
           $msys2Outcome = "${{ steps.msys2_duckdb.outcome }}"
+          $msys2RetryOutcome = "${{ steps.msys2_duckdb_retry.outcome }}"
           $msys2Location = "${{ steps.msys2_duckdb.outputs['msys2-location'] }}"
+          $retryLocation = "${{ steps.msys2_duckdb_retry.outputs['msys2-location'] }}"
+          if ([string]::IsNullOrWhiteSpace($msys2Location)) { $msys2Location = $retryLocation }
           $candidateBins = @()
           if (-not [string]::IsNullOrWhiteSpace($msys2Location)) {
             $candidateBins += Join-Path $msys2Location 'ucrt64\bin'
@@ -208,6 +937,9 @@ jobs:
 
           if (-not $mingwBin) {
             Write-Error "❌ 未找到可用的 DuckDB UCRT64 编译器。已检查：$($candidateBins -join ', ')"
+            Write-Error "❌ MSYS2 安装结果=$msys2Outcome，重试结果=$msys2RetryOutcome；两次 setup-msys2 都没装出 gcc。"
+            Write-Error "   这通常是 hosted runner 冷启动/pacman 拉包失败，重跑该 job 即可；"
+            Write-Error "   若持续失败，检查 https://github.com/msys2/setup-msys2 的 update/install 参数或 runner 镜像。"
             exit 1
           }
 
@@ -225,77 +957,399 @@ jobs:
           Write-Host "✅ 已配置 DuckDB cgo 编译器: gcc=$gcc g++=$gxx"
 
       - name: Verify DuckDB CGO Toolchain (Windows AMD64)
-        if: ${{ matrix.build_optional_agents && matrix.platform == 'windows/amd64' }}
+        if: ${{ matrix.platform == 'windows/amd64' }}
         shell: pwsh
         run: |
           & "$env:CC" --version
           & "$env:CXX" --version
+
+      - name: Test Windows Online Updater (Windows AMD64)
+        if: ${{ matrix.platform == 'windows/amd64' }}
+        shell: pwsh
+        run: go test . ./internal/app -run '^(TestShouldEnableWindowsMSISingleInstanceOnlyForInstalledMainGUI|TestPrimaryWindowActivatorQueuesRequestsUntilRuntimeStartup|TestAcquireWindowsMSISingleInstance|TestResolveWindowsUpdateMaintenanceName|TestAcquireWindowsUpdateMaintenance|TestPrepareWindowsUpdateHandoff|TestWindowsPowerShellUpdater|TestBuildWindowsLaunchCommandUsesHiddenPowerShellFile|TestExpectedAssetNameForExecutableUsesWindowsPortableSuffix|TestShouldWindowsUpdateLaunchDownloadedAssetDirectly|TestResolveUpdateInstallMode|TestExpectedAssetNameForWindowsInstallMode|TestPortableUpdatePackageAcceptsZipAndLegacyExe|TestResolveReusableStagedUpdateForPlatformReusesPortableZipInsideStagedDir|TestResolveWindowsUpdateFinalTargetPathMapsDownloadedPortableZipToExe|TestResolveUpdateWorkspaceDirForPlatformSeparatesMSIFromInstallDirectory|TestValidateUpdatePackageForCurrentInstallMode|TestWindowsUpdateRequiresExplicitCloseConfirmation|TestInstallUpdateAndRestartRequiresCloseConfirmationOnWindows|TestInstallUpdateAndRestartSkipsCloseConfirmationForSingleWindowsInstance|TestInstallUpdateAndRestartMSI|TestFindOtherWindowsUpdateInstances|TestCloseWindowsUpdateInstances|TestInstallUpdateAndRestartClosesOtherTargetInstances|TestBuildWindowsMSIUpdatePowerShellScript|TestBuildWindowsMSILaunchCommand|TestResolveWindowsMSIExecPath)' -count=1 -timeout=3m
 
       # ---- 生成 dev 版本号 ----
       - name: Generate Dev Version
         id: version
         shell: bash
         run: |
-          SHORT_SHA=$(git rev-parse --short HEAD)
+          SHORT_SHA="${GITHUB_SHA:0:7}"
           DEV_VERSION="dev-${SHORT_SHA}"
           echo "version=${DEV_VERSION}" >> "$GITHUB_OUTPUT"
           echo "📌 Dev 版本号: ${DEV_VERSION}"
 
       - name: Build
         shell: bash
+        env:
+          GONAVI_WAILS3: ${{ vars.GONAVI_WAILS3 }}
         run: |
           set -euo pipefail
           DEV_VERSION="${{ steps.version.outputs.version }}"
-          if [ -n "${{ matrix.wails_tags }}" ]; then
-            wails build -platform ${{ matrix.platform }} -clean -o ${{ matrix.build_name }} -tags "${{ matrix.wails_tags }}" -ldflags "-s -w -X GoNavi-Wails/internal/app.AppVersion=${DEV_VERSION}"
+          revision_contract_args=(
+            --role gui
+            --platform "${{ matrix.platform }}"
+            --output-dir driver-revision-contract
+          )
+          if [[ -n "${{ matrix.driver_revision_variant }}" ]]; then
+            revision_contract_args+=(--variant "${{ matrix.driver_revision_variant }}")
+          fi
+          ./tools/write-driver-revision-contract.sh "${revision_contract_args[@]}"
+          REVISION_HASH="$(python3 - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          print(hashlib.sha256(Path("internal/db/driver_agent_revisions_gen.go").read_bytes()).hexdigest())
+          PY
+          )"
+          export GOCACHE="${RUNNER_TEMP}/go-build-${{ matrix.os_name }}-${{ matrix.arch_name }}-${REVISION_HASH}"
+          mkdir -p "$GOCACHE"
+          echo "🧭 使用隔离 GOCACHE：$GOCACHE"
+          python3 scripts/ci-apply-wails-webkit-tags.py "${{ matrix.linux_webkit }}"
+          # Wails v3.1.0 only supports the GTK3/WebKitGTK 4.1 stack (or GTK4/6.0).
+          # Keep the WebKitGTK 4.0 rows on the v2 build; their runners only have
+          # the 4.0 development package.
+          if [ "${GONAVI_WAILS3:-1}" = "1" ] && [ "${{ matrix.linux_webkit }}" != "4.0" ]; then
+            bash scripts/ci-build-wails3-release.sh \
+              "${{ matrix.platform }}" "${{ matrix.build_name }}" "${DEV_VERSION}"
+          elif [ -n "${{ matrix.wails_tags }}" ]; then
+            wails build -s -skipbindings -trimpath -platform ${{ matrix.platform }} -clean -o ${{ matrix.build_name }} -tags "${{ matrix.wails_tags }}" -ldflags "-s -w -X GoNavi-Wails/internal/app.AppVersion=${DEV_VERSION}"
           else
-            wails build -platform ${{ matrix.platform }} -clean -o ${{ matrix.build_name }} -ldflags "-s -w -X GoNavi-Wails/internal/app.AppVersion=${DEV_VERSION}"
+            wails build -s -skipbindings -trimpath -platform ${{ matrix.platform }} -clean -o ${{ matrix.build_name }} -ldflags "-s -w -X GoNavi-Wails/internal/app.AppVersion=${DEV_VERSION}"
+          fi
+
+      - name: Select Platform Driver Set
+        id: platform_drivers
+        if: ${{ matrix.build_optional_agents && needs.driver_agents.outputs.has_changes == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.platform }}" in
+            darwin/amd64)
+              DRIVERS='${{ needs.driver_agents.outputs.drivers_darwin_amd64 }}'
+              ;;
+            darwin/arm64)
+              DRIVERS='${{ needs.driver_agents.outputs.drivers_darwin_arm64 }}'
+              ;;
+            windows/amd64)
+              DRIVERS='${{ needs.driver_agents.outputs.drivers_windows_amd64 }}'
+              ;;
+            windows/arm64)
+              DRIVERS='${{ needs.driver_agents.outputs.drivers_windows_arm64 }}'
+              ;;
+            linux/amd64)
+              DRIVERS='${{ needs.driver_agents.outputs.drivers_linux_amd64 }}'
+              ;;
+            linux/arm64)
+              DRIVERS='${{ needs.driver_agents.outputs.drivers_linux_arm64 }}'
+              ;;
+            *)
+              echo "unsupported platform: ${{ matrix.platform }}" >&2
+              exit 1
+              ;;
+          esac
+          echo "drivers=${DRIVERS}" >> "$GITHUB_OUTPUT"
+          if [[ -n "$DRIVERS" ]]; then
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+            echo "🧭 当前平台最终需要重建的 driver agents: ${DRIVERS}"
+          else
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            echo "🧭 当前平台无需重建 driver agents"
           fi
 
       - name: Build Optional Driver Agents
-        if: ${{ matrix.build_optional_agents }}
+        if: ${{ matrix.build_optional_agents && steps.platform_drivers.outputs.has_changes == 'true' }}
         shell: bash
+        env:
+          CHANGED_DRIVER_AGENTS: ${{ steps.platform_drivers.outputs.drivers }}
         run: |
           set -euo pipefail
           TARGET_PLATFORM="${{ matrix.platform }}"
           GOOS="${TARGET_PLATFORM%%/*}"
           GOARCH="${TARGET_PLATFORM##*/}"
-          DRIVERS=(mariadb doris sphinx sqlserver sqlite duckdb dameng kingbase highgo vastbase mongodb tdengine clickhouse)
+          # driver agent 经 internal/db 间接嵌入 shared/i18n，catalog.zip 漂移
+          # 同样会让其编译进过期目录；先重新生成再编译。
+          go generate ./shared/i18n
+          # 数据源描述表里声明的驱动（TiDB、崖山等）按描述表归一、取构建标签与发布平台。
+          source ./tools/datasource-registry.sh
+          load_datasource_registry "$PWD"
+          REVISION_HASH="$(python3 - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          print(hashlib.sha256(Path("internal/db/driver_agent_revisions_gen.go").read_bytes()).hexdigest())
+          PY
+          )"
+          export GOCACHE="${RUNNER_TEMP}/go-build-${{ matrix.os_name }}-${{ matrix.arch_name }}-${REVISION_HASH}"
+          mkdir -p "$GOCACHE"
+          echo "🧭 可选驱动使用隔离 GOCACHE：$GOCACHE"
+          normalize_driver_token() {
+            local value
+            value="$(printf '%s' "${1:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+            case "$value" in
+              "") return 1 ;;
+              doris|diros) echo "doris" ;;
+              open_gauss|open-gauss) echo "opengauss" ;;
+              gaussdb|gauss_db|gauss-db) echo "gaussdb" ;;
+              elastic|elasticsearch) echo "elasticsearch" ;;
+              mariadb|oceanbase|starrocks|sphinx|sqlserver|sqlite|duckdb|dameng|kingbase|highgo|vastbase|opengauss|gaussdb|iris|cache|mongodb|tdengine|iotdb|clickhouse|trino|kafka|rocketmq|pulsar)
+                echo "$value"
+                ;;
+              *)
+                if registry_normalize_driver "$value"; then
+                  return 0
+                fi
+                echo "❌ 不支持的 driver-agent：${1:-}" >&2
+                return 1
+                ;;
+            esac
+          }
+
+          build_driver_name() {
+            echo "$1"
+          }
+
+          declare -a RAW_DRIVERS=()
+          declare -a DRIVERS=()
+          IFS=',' read -r -a RAW_DRIVERS <<< "$CHANGED_DRIVER_AGENTS"
+          for RAW_DRIVER in "${RAW_DRIVERS[@]}"; do
+            [[ -n "${RAW_DRIVER//[[:space:]]/}" ]] || continue
+            # 清单里出现无法识别的驱动时直接失败：此前这里静默跳过，新驱动整批漏发而 CI 仍然是绿的。
+            if ! DRIVER="$(normalize_driver_token "$RAW_DRIVER")"; then
+              echo "❌ 驱动构建清单里有无法识别的 driver-agent：${RAW_DRIVER}" >&2
+              exit 1
+            fi
+            DRIVERS+=("$DRIVER")
+          done
+          if [ ${#DRIVERS[@]} -eq 0 ]; then
+            echo "🧭 没有需要构建的 driver-agent"
+            exit 0
+          fi
+          NORMALIZED_CHANGED_DRIVER_AGENTS="$(IFS=,; echo "${DRIVERS[*]}")"
+          echo "🧭 归一后的 driver-agent 构建列表：${NORMALIZED_CHANGED_DRIVER_AGENTS}"
           OUTDIR="drivers/${{ matrix.os_name }}"
           mkdir -p "$OUTDIR"
+          DUCKDB_WINDOWS_LIBRARY_VERSION="v1.4.4"
+          DUCKDB_WINDOWS_LIBRARY_URL="https://github.com/duckdb/duckdb/releases/download/${DUCKDB_WINDOWS_LIBRARY_VERSION}/libduckdb-windows-amd64.zip"
 
-          for DRIVER in "${DRIVERS[@]}"; do
-            BUILD_DRIVER="$DRIVER"
-            if [ "$DRIVER" = "doris" ]; then
-              BUILD_DRIVER="diros"
+          prepare_duckdb_windows_library() {
+            local lib_dir="$RUNNER_TEMP/duckdb-windows-${DUCKDB_WINDOWS_LIBRARY_VERSION}"
+            local extract_dir="$RUNNER_TEMP/duckdb-windows-extract-${DUCKDB_WINDOWS_LIBRARY_VERSION}"
+            local zip_path="$RUNNER_TEMP/libduckdb-windows-amd64.zip"
+            if [ -f "$lib_dir/duckdb.dll" ] && [ -f "$lib_dir/libduckdb.dll.a" ] && [ -f "$lib_dir/libduckdb.a" ]; then
+              echo "$lib_dir"
+              return 0
             fi
+            mkdir -p "$lib_dir"
+            rm -rf "$extract_dir"
+            rm -f "$zip_path"
+            local attempt dll_path
+            for attempt in 1 2 3 4 5; do
+              echo "📥 下载 DuckDB Windows 动态库 (${attempt}/5): ${DUCKDB_WINDOWS_LIBRARY_URL}" >&2
+              if curl --retry 5 --retry-delay 5 --retry-all-errors --connect-timeout 20 --max-time 300 -fsSL -H "Cache-Control: no-cache" "$DUCKDB_WINDOWS_LIBRARY_URL?nocache=${attempt}" -o "$zip_path"; then
+                # 用 python3 的 zipfile 做完整性校验：当前 windows runner 镜像没有
+                # unzip 命令（unzip: command not found），校验和解压都必须走 python3。
+                # 校验失败时打印大小与文件头，便于区分「截断」还是「错误页」。
+                if python3 -m zipfile -t "$zip_path" >/dev/null 2>&1; then
+                  rm -rf "$lib_dir"
+                  rm -rf "$extract_dir"
+                  mkdir -p "$lib_dir"
+                  mkdir -p "$extract_dir"
+                  python3 -m zipfile -e "$zip_path" "$extract_dir"
+                  dll_path="$(find "$extract_dir" -type f -name duckdb.dll | head -n 1 || true)"
+                  if [ -z "$dll_path" ]; then
+                    echo "   zip 内容列表（前 10 条）：" >&2
+                    python3 -m zipfile -l "$zip_path" 2>/dev/null | head -n 10 >&2
+                  fi
+                  if [ -n "$dll_path" ]; then
+                    cp "$dll_path" "$lib_dir/duckdb.dll"
+                    go run ./cmd/mingw-import-lib \
+                      --dll "$lib_dir/duckdb.dll" \
+                      --output-lib "$lib_dir/libduckdb.dll.a"
+                    cp "$lib_dir/libduckdb.dll.a" "$lib_dir/libduckdb.a"
+                    rm -rf "$extract_dir"
+                    echo "$lib_dir"
+                    return 0
+                  fi
+                  echo "⚠️ DuckDB Windows 动态库压缩包缺少 duckdb.dll，准备重试" >&2
+                else
+                  echo "⚠️ DuckDB Windows 动态库压缩包校验失败，准备重试" >&2
+                  python3 -c "import os,sys; p=sys.argv[1]; d=open(p,'rb').read(16); print(f'   size={os.path.getsize(p)} head={d.hex()}')" "$zip_path" >&2
+                fi
+              else
+                echo "⚠️ DuckDB Windows 动态库下载失败，准备重试" >&2
+              fi
+              rm -f "$zip_path"
+              rm -rf "$lib_dir"
+              rm -rf "$extract_dir"
+              mkdir -p "$lib_dir"
+              sleep $((attempt * 2))
+            done
+            echo "❌ 无法准备 DuckDB Windows 动态库：${DUCKDB_WINDOWS_LIBRARY_URL}" >&2
+            return 1
+          }
+
+          build_single_driver() {
+            local DRIVER="$1"
+            local BUILD_DRIVER DRIVER_CGO DRIVER_VARIANT TAG BUILD_TAGS OUTPUT_STEM OUTPUT OUTPUT_PATH DUCKDB_LIB_DIR
+            local -a DRIVER_VARIANTS=()
+            BUILD_DRIVER="$(build_driver_name "$DRIVER")"
             if [ "$DRIVER" = "duckdb" ] && [ "$GOOS" = "windows" ] && [ "$GOARCH" != "amd64" ]; then
               echo "⚠️ 跳过 DuckDB driver（当前平台 ${GOOS}/${GOARCH} 不受支持，仅支持 windows/amd64）"
-              continue
+              return 0
             fi
-            TAG="gonavi_${BUILD_DRIVER}_driver"
-            OUTPUT="${DRIVER}-driver-agent-${GOOS}-${GOARCH}"
-            if [ "$GOOS" = "windows" ]; then
-              OUTPUT="${OUTPUT}.exe"
+            if ! registry_driver_platform_supported "$DRIVER" "$TARGET_PLATFORM"; then
+              echo "⚠️ 跳过 ${DRIVER} driver（描述表未声明 ${TARGET_PLATFORM} 平台）"
+              return 0
             fi
-            OUTPUT_PATH="${OUTDIR}/${OUTPUT}"
-            echo "🔧 构建 ${OUTPUT_PATH} (tag=${TAG})"
+            DRIVER_CGO="$(registry_driver_cgo "$DRIVER" 2>/dev/null || echo 0)"
+            DRIVER_VARIANTS=("")
+            if [ "$DRIVER" = "mongodb" ]; then
+              DRIVER_VARIANTS=("v1" "v2" "")
+            fi
+            for DRIVER_VARIANT in "${DRIVER_VARIANTS[@]}"; do
+              TAG="$(registry_driver_build_tag "$DRIVER" 2>/dev/null || echo "gonavi_${BUILD_DRIVER}_driver")"
+              BUILD_TAGS="$TAG"
+              OUTPUT_STEM="${DRIVER}-driver-agent"
+              if [ "$DRIVER" = "mongodb" ]; then
+                if [ "$DRIVER_VARIANT" = "v1" ]; then
+                  BUILD_TAGS="gonavi_mongodb_driver_v1"
+                  OUTPUT_STEM="mongodb-driver-agent-v1"
+                elif [ "$DRIVER_VARIANT" = "v2" ]; then
+                  BUILD_TAGS="gonavi_mongodb_driver"
+                  OUTPUT_STEM="mongodb-driver-agent-v2"
+                else
+                  BUILD_TAGS="gonavi_mongodb_driver"
+                fi
+              fi
+              OUTPUT="${OUTPUT_STEM}-${GOOS}-${GOARCH}"
+              if [ "$GOOS" = "windows" ]; then
+                OUTPUT="${OUTPUT}.exe"
+              fi
+              OUTPUT_PATH="${OUTDIR}/${OUTPUT}"
+              DUCKDB_LIB_DIR=""
+              if [ "$DRIVER" = "duckdb" ] && [ "$GOOS" = "windows" ] && [ "$GOARCH" = "amd64" ]; then
+                DUCKDB_LIB_DIR="$(prepare_duckdb_windows_library)"
+                BUILD_TAGS="${BUILD_TAGS} duckdb_use_lib"
+              fi
+              echo "🔧 构建 ${OUTPUT_PATH} (tags=${BUILD_TAGS})"
+              if [ "$DRIVER" = "duckdb" ]; then
+                if [ -n "$DUCKDB_LIB_DIR" ]; then
+                  local DUCKDB_LIB_DIR_GCC DUCKDB_LIB_DIR_PATH DUCKDB_WINDOWS_CGO_LDFLAGS
+                  DUCKDB_LIB_DIR_GCC="$(cygpath -m "$DUCKDB_LIB_DIR")"
+                  DUCKDB_LIB_DIR_PATH="$(cygpath -u "$DUCKDB_LIB_DIR")"
+                  # cgo 会把每个 CGO_LDFLAGS 片段转成 //go:cgo_ldflag，-L 参数不能再额外包引号。
+                  DUCKDB_WINDOWS_CGO_LDFLAGS="-L${DUCKDB_LIB_DIR_GCC} -lduckdb -lstdc++ -lm -lws2_32 -lwsock32 -lrstrtmgr"
+                  CGO_ENABLED=1 GOOS="$GOOS" GOARCH="$GOARCH" CGO_LDFLAGS="${DUCKDB_WINDOWS_CGO_LDFLAGS}" PATH="${DUCKDB_LIB_DIR_PATH}:$PATH" go build \
+                    -tags "${BUILD_TAGS}" \
+                    -trimpath \
+                    -ldflags "-s -w" \
+                    -o "${OUTPUT_PATH}" \
+                    ./cmd/optional-driver-agent
+                  cp "$DUCKDB_LIB_DIR/duckdb.dll" "$OUTDIR/duckdb.dll"
+                  bash ./tools/compress-driver-artifact.sh "$OUTDIR/duckdb.dll" "$TARGET_PLATFORM" "${{ matrix.os_name }}/duckdb.dll"
+                else
+                  CGO_ENABLED=1 GOOS="$GOOS" GOARCH="$GOARCH" go build \
+                    -tags "${BUILD_TAGS}" \
+                    -trimpath \
+                    -ldflags "-s -w" \
+                    -o "${OUTPUT_PATH}" \
+                    ./cmd/optional-driver-agent
+                fi
+              else
+                CGO_ENABLED="${DRIVER_CGO:-0}" GOOS="$GOOS" GOARCH="$GOARCH" go build \
+                  -tags "${BUILD_TAGS}" \
+                  -trimpath \
+                  -ldflags "-s -w" \
+                  -o "${OUTPUT_PATH}" \
+                  ./cmd/optional-driver-agent
+              fi
+              bash ./tools/compress-driver-artifact.sh "${OUTPUT_PATH}" "$TARGET_PLATFORM" "${{ matrix.os_name }}/${OUTPUT}"
+              if [ "$DRIVER" = "duckdb" ] && [ -n "$DUCKDB_LIB_DIR" ]; then
+                DUCKDB_ZIP_PATH="${OUTDIR}/duckdb-driver.zip"
+                export DUCKDB_ZIP_PATH
+                export DUCKDB_AGENT_PATH="${OUTPUT_PATH}"
+                export DUCKDB_DLL_PATH="${OUTDIR}/duckdb.dll"
+              python3 - <<'PY'
+          import os
+          import zipfile
+
+          zip_path = os.environ["DUCKDB_ZIP_PATH"]
+          entries = [
+              ("Windows/duckdb-driver-agent-windows-amd64.exe", os.environ["DUCKDB_AGENT_PATH"]),
+              ("Windows/duckdb.dll", os.environ["DUCKDB_DLL_PATH"]),
+          ]
+
+          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as zf:
+              for arcname, src in entries:
+                  if not os.path.isfile(src):
+                      raise FileNotFoundError(src)
+                  zf.write(src, arcname)
+          PY
+                echo "📦 已生成 DuckDB Windows 专属驱动包: ${DUCKDB_ZIP_PATH}"
+              fi
+            done
+          }
+
+          # 并行编译纯 Go 驱动代理与 UPX 压缩以吃满多核，duckdb（含 cgo / 外部动态库）独立顺序执行避免资源争抢。
+          # set -u 下空数组展开在 bash 3.2（macOS runner 默认）仍会报 unbound variable，
+          # 统一用 ${arr[@]+${arr[@]}} 形式，避免「没有 duckdb 待构建」时整步失败。
+          MAX_DRIVER_BUILD_JOBS=3
+          declare -a SERIAL_DRIVERS=()
+          declare -a PARALLEL_DRIVERS=()
+          for DRIVER in "${DRIVERS[@]}"; do
             if [ "$DRIVER" = "duckdb" ]; then
-              CGO_ENABLED=1 GOOS="$GOOS" GOARCH="$GOARCH" go build \
-                -tags "${TAG}" \
-                -trimpath \
-                -ldflags "-s -w" \
-                -o "${OUTPUT_PATH}" \
-                ./cmd/optional-driver-agent
+              SERIAL_DRIVERS+=("$DRIVER")
             else
-              CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build \
-                -tags "${TAG}" \
-                -trimpath \
-                -ldflags "-s -w" \
-                -o "${OUTPUT_PATH}" \
-                ./cmd/optional-driver-agent
+              PARALLEL_DRIVERS+=("$DRIVER")
             fi
           done
+
+          declare -a DRIVER_PIDS=()
+          declare -a DRIVER_PID_NAMES=()
+          DRIVER_BUILD_FAILED=0
+          wait_oldest_driver_build() {
+            local pid="${DRIVER_PIDS[0]}"
+            local name="${DRIVER_PID_NAMES[0]}"
+            if ! wait "$pid"; then
+              echo "❌ 驱动构建失败：${name} (${TARGET_PLATFORM})" >&2
+              DRIVER_BUILD_FAILED=1
+            fi
+            if [ "${#DRIVER_PIDS[@]}" -le 1 ]; then
+              DRIVER_PIDS=()
+              DRIVER_PID_NAMES=()
+            else
+              DRIVER_PIDS=("${DRIVER_PIDS[@]:1}")
+              DRIVER_PID_NAMES=("${DRIVER_PID_NAMES[@]:1}")
+            fi
+          }
+
+          for DRIVER in ${PARALLEL_DRIVERS[@]+"${PARALLEL_DRIVERS[@]}"}; do
+            while [ "${#DRIVER_PIDS[@]}" -ge "$MAX_DRIVER_BUILD_JOBS" ]; do
+              wait_oldest_driver_build
+            done
+            build_single_driver "$DRIVER" &
+            DRIVER_PIDS+=("$!")
+            DRIVER_PID_NAMES+=("$DRIVER")
+          done
+          while [ "${#DRIVER_PIDS[@]}" -gt 0 ]; do
+            wait_oldest_driver_build
+          done
+          if [ "$DRIVER_BUILD_FAILED" -ne 0 ]; then
+            exit 1
+          fi
+          for DRIVER in ${SERIAL_DRIVERS[@]+"${SERIAL_DRIVERS[@]}"}; do
+            build_single_driver "$DRIVER"
+          done
+
+          bash ./tools/verify-driver-agent-revisions.sh \
+            --assets-dir drivers \
+            --platform "$TARGET_PLATFORM" \
+            --drivers "$NORMALIZED_CHANGED_DRIVER_AGENTS"
+
+          mkdir -p driver-provenance
+          python3 ./tools/generate-driver-release-manifest.py \
+            --assets-dir drivers \
+            --provenance-output "driver-provenance/${GOOS}-${GOARCH}.json"
 
       # macOS Packaging
       - name: Package macOS DMG
@@ -305,12 +1359,15 @@ jobs:
           VERSION="${{ steps.version.outputs.version }}"
           cd build/bin
           
-          APP_PATH=$(find . -maxdepth 1 -name "*.app" | head -n 1)
-          if [ -z "$APP_PATH" ]; then
-            echo "❌ 未找到 .app 应用包!"
+          APP_PATH="./GoNavi.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "❌ 未找到固定名称 GoNavi.app 应用包!"
             exit 1
           fi
-          APP_NAME=$(basename "$APP_PATH")
+          APP_NAME="GoNavi.app"
+          mkdir -p "$APP_NAME/Contents/Resources"
+          cp ../../LICENSE "$APP_NAME/Contents/Resources/LICENSE"
+          cp ../../NOTICE "$APP_NAME/Contents/Resources/NOTICE"
 
           APP_BIN=$(find "$APP_PATH/Contents/MacOS" -maxdepth 1 -type f | head -n 1)
           if [ -z "$APP_BIN" ]; then
@@ -319,7 +1376,7 @@ jobs:
           fi
           echo "ℹ️ macOS 产物不执行 UPX 压缩，保留原始主程序。"
           
-          echo "🔏 正在进行 Ad-hoc 签名..."
+          echo "🔏 Signing dev DMG with an ad-hoc identity (not for production distribution)..."
           codesign --force --deep --sign - "$APP_NAME"
           
           DMG_NAME="${{ matrix.build_name }}.dmg"
@@ -336,18 +1393,47 @@ jobs:
             --app-drop-link 600 185 \
             "$DMG_NAME" \
             "$APP_NAME"
+
+          # create-dmg 只会输出 zlib(UDZO); 100MB 级主程序改用 LZMA(ULMO) 通常能再
+          # 省 8-10MB。dev DMG 不做签名/公证, 转换放在挂载校验之前即可; 失败则保留
+          # create-dmg 的原始产物, 不影响发布。
+          BEFORE_BYTES=$(wc -c <"$DMG_NAME" | tr -d '[:space:]')
+          ULMO_DMG="${DMG_NAME%.dmg}-ulmo.dmg"
+          rm -f "$ULMO_DMG"
+          if hdiutil convert "$DMG_NAME" -format ULMO -o "$ULMO_DMG" >/dev/null 2>&1 && [ -f "$ULMO_DMG" ]; then
+            mv "$ULMO_DMG" "$DMG_NAME"
+            AFTER_BYTES=$(wc -c <"$DMG_NAME" | tr -d '[:space:]')
+            echo "🗜️ DMG 已改用 ULMO(LZMA): $((BEFORE_BYTES / 1024 / 1024))MB -> $((AFTER_BYTES / 1024 / 1024))MB"
+          else
+            rm -f "$ULMO_DMG"
+            echo "::warning title=DMG ULMO 压缩跳过::hdiutil convert 失败, 保留 create-dmg 的默认压缩"
+          fi
+
+          VERIFY_MOUNT_DIR=$(mktemp -d "${TMPDIR:-/tmp}/gonavi-dev-verify.XXXXXX")
+          hdiutil attach -nobrowse -readonly -mountpoint "$VERIFY_MOUNT_DIR" "$DMG_NAME" >/dev/null
+          PACKAGED_APP="$VERIFY_MOUNT_DIR/GoNavi.app"
+          if [ ! -d "$PACKAGED_APP" ]; then
+            echo "❌ DMG 内未找到固定名称 GoNavi.app 应用包!"
+            hdiutil detach "$VERIFY_MOUNT_DIR" -quiet >/dev/null 2>&1 || true
+            exit 1
+          fi
+          codesign --verify --deep --strict --verbose=4 "$PACKAGED_APP"
+          hdiutil detach "$VERIFY_MOUNT_DIR" -quiet >/dev/null 2>&1 || true
             
           mv "$DMG_NAME" "../../$FINAL_NAME"
 
       # Windows Packaging
-      - name: Package Windows EXE
+      - name: Package Windows Portable ZIP, bridge EXE, and MSI
         if: contains(matrix.platform, 'windows')
         shell: pwsh
         run: |
           Set-Location build/bin
           $version = "${{ steps.version.outputs.version }}"
           $target = "${{ matrix.build_name }}"
-          $finalExeName = "GoNavi-$version-${{ matrix.os_name }}-${{ matrix.arch_name }}${{ matrix.artifact_suffix }}.exe"
+          $archName = "${{ matrix.arch_name }}"
+          $portableExeName = "GoNavi-$version-${{ matrix.os_name }}-$archName${{ matrix.artifact_suffix }}-Portable.exe"
+          $portableZipName = "GoNavi-$version-${{ matrix.os_name }}-$archName${{ matrix.artifact_suffix }}-Portable.zip"
+          $msiName = "GoNavi-$version-${{ matrix.os_name }}-$archName${{ matrix.artifact_suffix }}-Installer.msi"
 
           if (Test-Path "$target.exe") {
               $finalExe = "$target.exe"
@@ -359,39 +1445,102 @@ jobs:
               exit 1
           }
 
-          $isArm64Target = "${{ matrix.arch_name }}".ToLowerInvariant() -eq "arm64"
-          if ($isArm64Target) {
-              Write-Warning "⚠️ UPX 当前不支持 win64/arm64，跳过压缩并保留原始 EXE。"
-              $LASTEXITCODE = 0
-          } else {
-              $upxCmd = Get-Command upx -ErrorAction SilentlyContinue
-              if ($null -eq $upxCmd) {
-                  Write-Error "❌ 未找到 upx，无法保证 Windows 产物经过压缩"
-                  exit 1
+          Write-Host "ℹ️ 便携版 EXE 采用 7z SFX 静默自解压（官方 LZMA SDK 7zSD.sfx，版本+SHA256 锁定，双击无感启动）。"
+
+          $releaseRoot = (Resolve-Path -LiteralPath "..\\..").Path
+          $licenseFile = (Resolve-Path -LiteralPath "..\\..\\LICENSE").Path
+          $noticeFile = (Resolve-Path -LiteralPath "..\\..\\NOTICE").Path
+
+          Write-Host "📦 输出 7z SFX 便携版 EXE $portableExeName..."
+          $finalExePath = (Resolve-Path -LiteralPath $finalExe).Path
+          # SFX 便携版是附加产物，需要联网下载官方 LZMA SDK（偶发 DNS 失败）。
+          # 它失败不该拖垮同一次的 ZIP 与 MSI：降级为警告并在步骤摘要里说明。
+          $sfxOk = $true
+          try {
+              & (Join-Path $releaseRoot "tools\\make-portable-sfx.ps1") -SourceExe $finalExePath -OutputExe (Join-Path $releaseRoot $portableExeName) -LicenseFile $licenseFile -NoticeFile $noticeFile
+              if (-not (Test-Path -LiteralPath (Join-Path $releaseRoot $portableExeName))) {
+                  throw "SFX 便携版 EXE 未生成: $portableExeName"
               }
-              $beforeBytes = (Get-Item -LiteralPath $finalExe).Length
-              Write-Host "🗜️ 使用 UPX 压缩 $finalExe ..."
-              & upx --best --lzma --force $finalExe | Out-Host
-              if ($LASTEXITCODE -ne 0) {
-                  Write-Error "❌ UPX 压缩失败（$LASTEXITCODE）"
-                  exit 1
-              }
-              & upx -t $finalExe | Out-Host
-              if ($LASTEXITCODE -ne 0) {
-                  Write-Error "❌ UPX 校验失败（$LASTEXITCODE）"
-                  exit 1
-              }
-              $afterBytes = (Get-Item -LiteralPath $finalExe).Length
-              if ($afterBytes -lt $beforeBytes) {
-                  $savedBytes = $beforeBytes - $afterBytes
-                  Write-Host ("✅ UPX 压缩完成：{0:N2}MB -> {1:N2}MB，减少 {2:N2}MB" -f ($beforeBytes / 1MB), ($afterBytes / 1MB), ($savedBytes / 1MB))
-              } else {
-                  Write-Host ("ℹ️ UPX 压缩完成：{0:N2}MB -> {1:N2}MB" -f ($beforeBytes / 1MB), ($afterBytes / 1MB))
-              }
+          } catch {
+              $sfxOk = $false
+              Write-Host "::warning title=SFX 便携版已跳过::SFX 便携版 EXE 生成失败，ZIP 与 MSI 继续构建。原因: $($_.Exception.Message)"
           }
 
-          Write-Host "📦 输出 Windows 可执行文件 $finalExeName..."
-          Copy-Item -LiteralPath $finalExe -Destination "..\\..\\$finalExeName" -Force
+          $portableDir = Join-Path $env:RUNNER_TEMP "gonavi-portable-$archName"
+          if (Test-Path -LiteralPath $portableDir) {
+              Remove-Item -LiteralPath $portableDir -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $portableDir -Force | Out-Null
+          $portableApp = Join-Path $portableDir "GoNavi.exe"
+          $portableLicense = Join-Path $portableDir "LICENSE"
+          $portableNotice = Join-Path $portableDir "NOTICE"
+          Copy-Item -LiteralPath $finalExe -Destination $portableApp -Force
+          Copy-Item -LiteralPath $licenseFile -Destination $portableLicense -Force
+          Copy-Item -LiteralPath $noticeFile -Destination $portableNotice -Force
+          $portableFiles = @($portableApp, $portableLicense, $portableNotice)
+          $portableZipPath = Join-Path $releaseRoot $portableZipName
+          Write-Host "📦 生成普通 Windows Portable ZIP $portableZipName..."
+          Compress-Archive -LiteralPath $portableFiles -DestinationPath $portableZipPath -CompressionLevel Optimal -Force
+          if (-not (Test-Path -LiteralPath $portableZipPath -PathType Leaf) -or (Get-Item -LiteralPath $portableZipPath).Length -le 0) {
+              throw "Windows Portable ZIP 生成失败: $portableZipPath"
+          }
+
+          $runNumber = [int64]$env:GITHUB_RUN_NUMBER
+          if ($runNumber -le 0 -or $runNumber -gt 65535) {
+              throw "GitHub run number 无法映射为 MSI 版本号: $runNumber"
+          }
+          $productVersion = "255.0.$runNumber"
+          $wixArch = if ($archName -eq "Arm64") { "arm64" } else { "x64" }
+          $componentGuid = if ($archName -eq "Arm64") {
+              "7F4C7757-329F-42B0-B312-D4B8AD50415E"
+          } else {
+              "0BCEE70B-9CF2-449C-9ADE-190188493234"
+          }
+          $desktopShortcutComponentGuid = if ($archName -eq "Arm64") {
+              "3CF7DCD2-2658-432D-8677-AB6BB34A9659"
+          } else {
+              "114030DD-DB5F-460A-9CAC-997680E9F938"
+          }
+
+          $licenseText = Get-Content -LiteralPath $licenseFile -Raw
+          $escapedLicense = $licenseText.Replace('\', '\\').Replace('{', '\{').Replace('}', '\}')
+          $escapedLicense = $escapedLicense -replace "`r?`n", "\par`r`n"
+          $licenseRtf = Join-Path $env:RUNNER_TEMP "GoNavi-License.rtf"
+          $rtfContent = "{\rtf1\ansi\deff0{\fonttbl{\f0 Segoe UI;}}\f0\fs18 $escapedLicense}"
+          Set-Content -LiteralPath $licenseRtf -Value $rtfContent -Encoding ascii
+
+          $sourceExe = (Resolve-Path -LiteralPath $finalExe).Path
+          $wxsPath = (Resolve-Path -LiteralPath "..\\windows\\installer.wxs").Path
+          $iconPath = (Resolve-Path -LiteralPath "..\\windows\\icon.ico").Path
+          $applyBrandIconScript = (Resolve-Path -LiteralPath "..\\windows\\apply-brand-icon.ps1").Path
+          $installMarkerPath = Join-Path $env:RUNNER_TEMP ".gonavi-msi-install"
+          Set-Content -LiteralPath $installMarkerPath -Value "MSI" -Encoding ascii -NoNewline
+          $installMarkerPath = (Resolve-Path -LiteralPath $installMarkerPath).Path
+          $wixIntermediateDir = Join-Path $env:RUNNER_TEMP "wixobj-$archName"
+          Write-Host "📦 生成 Windows MSI 安装程序 $msiName (version=$productVersion arch=$wixArch)..."
+          wix build $wxsPath `
+              -arch $wixArch `
+              -ext "WixToolset.UI.wixext/6.0.2" `
+              -d "ProductName=GoNavi" `
+              -d "ProductVersion=$productVersion" `
+              -d "UpgradeCode=CDD6BF2F-ED1E-4345-A0AB-DCDB7E15FB23" `
+              -d "ComponentGuid=$componentGuid" `
+              -d "DesktopShortcutComponentGuid=$desktopShortcutComponentGuid" `
+              -d "InstallFolderName=GoNavi" `
+              -d "RegistryKeyName=GoNavi" `
+              -d "SourceExe=$sourceExe" `
+              -d "InstallMarker=$installMarkerPath" `
+              -d "IconPath=$iconPath" `
+              -d "ApplyBrandIconScript=$applyBrandIconScript" `
+              -d "LicenseRtf=$licenseRtf" `
+              -d "LicenseFile=$licenseFile" `
+              -d "NoticeFile=$noticeFile" `
+              -pdbtype none `
+              -intermediatefolder $wixIntermediateDir `
+              -out "..\\..\\$msiName"
+          if ($LASTEXITCODE -ne 0) {
+              throw "WiX MSI 构建失败，退出码: $LASTEXITCODE"
+          }
 
       # Linux Packaging
       - name: Package Linux
@@ -422,7 +1571,7 @@ jobs:
           fi
 
           echo "📦 正在打包 $TAR_NAME..."
-          tar -czvf "$TAR_NAME" "$TARGET"
+          tar -czvf "$TAR_NAME" "$TARGET" -C ../.. LICENSE NOTICE
           mv "$TAR_NAME" ../../
 
           if [ -f /tmp/skip-appimage ]; then
@@ -433,18 +1582,22 @@ jobs:
           echo "📦 正在生成 AppImage..."
           mkdir -p AppDir/usr/bin
           mkdir -p AppDir/usr/share/applications
+          mkdir -p AppDir/usr/share/doc/gonavi
           mkdir -p AppDir/usr/share/icons/hicolor/256x256/apps
 
           cp "$TARGET" AppDir/usr/bin/gonavi
+          cp ../../LICENSE AppDir/usr/share/doc/gonavi/LICENSE
+          cp ../../NOTICE AppDir/usr/share/doc/gonavi/NOTICE
 
           printf '%s\n' \
             '[Desktop Entry]' \
             'Name=GoNavi' \
-            'Exec=gonavi' \
+            'Exec=gonavi %u' \
             'Icon=gonavi' \
             'Type=Application' \
             'Categories=Development;Database;' \
             'Comment=Database Management Tool' \
+            'MimeType=x-scheme-handler/gonavi;text/x-sql;' \
             > AppDir/usr/share/applications/gonavi.desktop
 
           cp AppDir/usr/share/applications/gonavi.desktop AppDir/gonavi.desktop
@@ -476,185 +1629,49 @@ jobs:
           fi
 
       - name: Upload Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: dev-build-artifacts-${{ strategy.job-index }}
           path: |
             GoNavi-*.dmg
             GoNavi-*.exe
+            GoNavi-*.zip
+            GoNavi-*.msi
             GoNavi-*.tar.gz
             GoNavi-*.AppImage
             drivers/**
+            driver-provenance/**
           retention-days: 7
 
-  # 汇总所有产物并发布为 Pre-release
-  release:
-    name: Publish Dev Pre-release
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download All Artifacts
-        uses: actions/download-artifact@v4
+      - name: Upload dev GUI driver revision contract
+        uses: actions/upload-artifact@v6
         with:
-          path: release-assets
-          pattern: dev-build-artifacts-*
-          merge-multiple: true
+          name: dev-gui-driver-revision-contract-${{ matrix.build_name }}
+          path: driver-revision-contract/*.sha256
+          if-no-files-found: error
+          retention-days: 1
 
-      - name: List Assets
-        run: ls -R release-assets
-
-      - name: Package Driver Agents Bundle
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd release-assets
-          if [ ! -d drivers ]; then
-            echo "⚠️ 未找到 drivers 目录，跳过驱动总包打包"
-            exit 0
-          fi
-          if [ -z "$(find drivers -type f 2>/dev/null | head -n 1)" ]; then
-            echo "⚠️ drivers 目录为空，跳过驱动总包打包"
-            rm -rf drivers
-            exit 0
-          fi
-
-          echo "📦 打包驱动总包：GoNavi-DriverAgents.zip"
-          python3 - <<'PY'
-          import json
-          import os
-          import zipfile
-          from pathlib import Path
-
-          out_name = "GoNavi-DriverAgents.zip"
-          index_name = "GoNavi-DriverAgents-Index.json"
-          base = Path("drivers")
-          out_path = Path(out_name)
-          index_path = Path(index_name)
-          if out_path.exists():
-              out_path.unlink()
-          if index_path.exists():
-              index_path.unlink()
-
-          size_index = {}
-          with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-              for p in base.rglob("*"):
-                  if not p.is_file():
-                      continue
-                  arcname = p.relative_to(base).as_posix()
-                  zf.write(p, arcname)
-                  size_index[p.name] = p.stat().st_size
-
-          index_path.write_text(
-              json.dumps({"assets": size_index}, ensure_ascii=False, indent=2),
-              encoding="utf-8",
-          )
-
-          print(f"created {out_name} size={out_path.stat().st_size} bytes")
-          print(f"created {index_name} entries={len(size_index)}")
-          PY
-
-          rm -rf drivers
-
-      - name: Generate SHA256SUMS
-        shell: bash
-        run: |
-          cd release-assets
-          FILES=()
-          while IFS= read -r file; do
-            if [ -n "$file" ]; then
-              FILES+=("$file")
-            fi
-          done < <(find . -maxdepth 1 -type f ! -name SHA256SUMS -exec basename {} \; | sort)
-          if [ ${#FILES[@]} -eq 0 ]; then
-            echo "⚠️ 未找到可签名资产，生成空 SHA256SUMS"
-            : > SHA256SUMS
-          else
-            sha256sum "${FILES[@]}" > SHA256SUMS
-          fi
+  build_win7:
+    name: Build windows/amd64 Win7
+    needs:
+      - frontend
+      - driver_revision_maps
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 60
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
 
       - name: Generate Dev Version
         id: version
-        run: |
-          SHORT_SHA="${GITHUB_SHA:0:7}"
-          DEV_VERSION="dev-${SHORT_SHA}"
-          echo "version=${DEV_VERSION}" >> "$GITHUB_OUTPUT"
-
-      - name: Format Build Time
-        id: build_time
         shell: bash
         run: |
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          from datetime import datetime, timezone, timedelta
+          set -euo pipefail
+          echo "version=dev-${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
 
-          raw = "${{ github.event.head_commit.timestamp }}"
-          dt = datetime.fromisoformat(raw)
-          china_tz = timezone(timedelta(hours=8))
-          formatted = dt.astimezone(china_tz).strftime("%Y-%m-%d %H:%M:%S")
-          print(f"display={formatted}")
-          PY
-
-      # 删除旧的 dev pre-release（保持只有最新一个）
-      - name: Reset Previous Dev Release
-        uses: actions/github-script@v7
+      - name: Build Windows 7 portable
+        uses: ./.github/actions/build-windows-win7
         with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          script: |
-            const tag = 'dev-latest';
-            const ref = `tags/${tag}`;
-            const { owner, repo } = context.repo;
-            const releases = await github.paginate(github.rest.repos.listReleases, {
-              owner,
-              repo,
-              per_page: 100,
-            });
-
-            const matchedReleases = releases.filter((release) => release.tag_name === tag);
-            if (matchedReleases.length === 0) {
-              core.info(`No existing releases found for tag ${tag}`);
-            } else {
-              for (const release of matchedReleases) {
-                core.info(`Deleting release ${release.id} (${release.name || 'unnamed'}) for tag ${tag}`);
-                await github.rest.repos.deleteRelease({
-                  owner,
-                  repo,
-                  release_id: release.id,
-                });
-              }
-            }
-
-            try {
-              await github.rest.git.deleteRef({
-                owner,
-                repo,
-                ref,
-              });
-              core.info(`Deleted ref ${ref}`);
-            } catch (error) {
-              if (error.status === 404) {
-                core.info(`No existing ref found for ${ref}`);
-              } else {
-                throw error;
-              }
-            }
-
-      - name: Create Dev Pre-release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: dev-latest
-          name: "🧪 Dev Build (${{ steps.version.outputs.version }})"
-          target_commitish: ${{ github.sha }}
-          files: release-assets/*
-          prerelease: true
-          draft: false
-          body: |
-            ## 🧪 测试版本 (Dev Build)
-
-            **版本**: `${{ steps.version.outputs.version }}`
-            **分支**: `dev`
-            **提交**: [`${{ github.sha }}`](${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }})
-            **构建时间**: ${{ steps.build_time.outputs.display }}
-
-            > ⚠️ 这是开发测试版本，仅供内部测试使用，不建议用于生产环境。
-            > 每次 push 到 `dev` 分支会自动覆盖此 release。
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          version: ${{ steps.version.outputs.version }}
+          artifact-name: dev-build-artifacts-win7
+          revision-map-artifact: dev-canonical-driver-revision-map-windows-amd64

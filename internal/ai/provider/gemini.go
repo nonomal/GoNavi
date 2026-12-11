@@ -32,11 +32,7 @@ func NewGeminiProvider(config ai.ProviderConfig) (Provider, error) {
 	}
 	model := strings.TrimSpace(config.Model)
 	if model == "" {
-		return nil, fmt.Errorf("模型 ID 不能为空，请在设置中选择或输入模型")
-	}
-	maxTokens := config.MaxTokens
-	if maxTokens <= 0 {
-		maxTokens = defaultOpenAIMaxTokens
+		return nil, fmt.Errorf("model ID is required; select or enter a model in Settings")
 	}
 	temperature := config.Temperature
 	if temperature <= 0 {
@@ -46,8 +42,9 @@ func NewGeminiProvider(config ai.ProviderConfig) (Provider, error) {
 	normalized := config
 	normalized.BaseURL = baseURL
 	normalized.Model = model
-	normalized.MaxTokens = maxTokens
 	normalized.Temperature = temperature
+	profile := ResolveThinkingProfile(config.Type, config.APIFormat, baseURL, model)
+	normalized.ThinkingIntensity = string(clampThinkingIntensityToProfile(config.ThinkingIntensity, profile))
 
 	return &GeminiProvider{
 		config:  normalized,
@@ -65,15 +62,15 @@ func (p *GeminiProvider) Name() string {
 
 func (p *GeminiProvider) Validate() error {
 	if strings.TrimSpace(p.config.APIKey) == "" {
-		return fmt.Errorf("API Key 不能为空")
+		return fmt.Errorf("API key is required")
 	}
 	return nil
 }
 
 type geminiRequest struct {
-	Contents         []geminiContent  `json:"contents"`
+	Contents          []geminiContent `json:"contents"`
 	SystemInstruction *geminiContent  `json:"systemInstruction,omitempty"`
-	GenerationConfig geminiGenConfig  `json:"generationConfig,omitempty"`
+	GenerationConfig  geminiGenConfig `json:"generationConfig,omitempty"`
 }
 
 type geminiContent struct {
@@ -92,8 +89,43 @@ type geminiBlob struct {
 }
 
 type geminiGenConfig struct {
-	Temperature     float64 `json:"temperature,omitempty"`
-	MaxOutputTokens int     `json:"maxOutputTokens,omitempty"`
+	Temperature     float64               `json:"temperature,omitempty"`
+	MaxOutputTokens int                   `json:"maxOutputTokens,omitempty"`
+	ThinkingConfig  *geminiThinkingConfig `json:"thinkingConfig,omitempty"`
+}
+
+// geminiThinkingConfig 兼容 Gemini 2.5 budget 与 Gemini 3 thinking_level。
+type geminiThinkingConfig struct {
+	ThinkingBudget *int   `json:"thinkingBudget,omitempty"`
+	ThinkingLevel  string `json:"thinkingLevel,omitempty"`
+}
+
+func (p *GeminiProvider) applyThinkingToGenConfig(cfg *geminiGenConfig) {
+	if cfg == nil {
+		return
+	}
+	intensity := NormalizeThinkingIntensity(p.config.ThinkingIntensity)
+	if intensity == "" {
+		return
+	}
+	level := geminiThinkingLevel(intensity)
+	budget := geminiThinkingBudget(intensity)
+	thinking := &geminiThinkingConfig{}
+	if intensity == ai.ThinkingIntensityOff || intensity == ai.ThinkingIntensity("none") {
+		zero := 0
+		thinking.ThinkingBudget = &zero
+		cfg.ThinkingConfig = thinking
+		return
+	}
+	if level != "" {
+		thinking.ThinkingLevel = strings.ToUpper(level)
+	}
+	// 同时带 budget，兼容仍识别 thinkingBudget 的 2.5 端点
+	if budget >= 0 {
+		b := budget
+		thinking.ThinkingBudget = &b
+	}
+	cfg.ThinkingConfig = thinking
 }
 
 type geminiResponse struct {
@@ -103,15 +135,35 @@ type geminiResponse struct {
 				Text string `json:"text"`
 			} `json:"parts"`
 		} `json:"content"`
+		FinishReason string `json:"finishReason,omitempty"`
 	} `json:"candidates"`
-	UsageMetadata *struct {
-		PromptTokenCount     int `json:"promptTokenCount"`
-		CandidatesTokenCount int `json:"candidatesTokenCount"`
-		TotalTokenCount      int `json:"totalTokenCount"`
-	} `json:"usageMetadata"`
-	Error *struct {
+	UsageMetadata *geminiUsageMetadata `json:"usageMetadata"`
+	Error         *struct {
 		Message string `json:"message"`
 	} `json:"error,omitempty"`
+}
+
+type geminiUsageMetadata struct {
+	PromptTokenCount        int  `json:"promptTokenCount"`
+	CandidatesTokenCount    int  `json:"candidatesTokenCount"`
+	TotalTokenCount         int  `json:"totalTokenCount"`
+	CachedContentTokenCount *int `json:"cachedContentTokenCount,omitempty"`
+}
+
+func normalizeGeminiUsage(usage *geminiUsageMetadata) ai.TokenUsage {
+	if usage == nil {
+		return ai.TokenUsage{}
+	}
+	result := ai.TokenUsage{
+		PromptTokens:     usage.PromptTokenCount,
+		CompletionTokens: usage.CandidatesTokenCount,
+		TotalTokens:      usage.TotalTokenCount,
+	}
+	if usage.CachedContentTokenCount != nil {
+		cached := *usage.CachedContentTokenCount
+		result.CachedTokens = &cached
+	}
+	return result
 }
 
 func (p *GeminiProvider) Chat(ctx context.Context, req ai.ChatRequest) (*ai.ChatResponse, error) {
@@ -132,23 +184,16 @@ func (p *GeminiProvider) Chat(ctx context.Context, req ai.ChatRequest) (*ai.Chat
 
 	var result geminiResponse
 	if err := json.NewDecoder(respBody).Decode(&result); err != nil {
-		return nil, fmt.Errorf("解析 Gemini 响应失败: %w", err)
+		return nil, fmt.Errorf("parse Gemini response failed: %w", err)
 	}
 	if result.Error != nil && result.Error.Message != "" {
-		return nil, fmt.Errorf("Gemini API 错误: %s", result.Error.Message)
+		return nil, fmt.Errorf("Gemini API error: %s", result.Error.Message)
 	}
 	if len(result.Candidates) == 0 || len(result.Candidates[0].Content.Parts) == 0 {
-		return nil, fmt.Errorf("Gemini 返回空响应")
+		return nil, fmt.Errorf("Gemini returned empty response")
 	}
 
-	var tokens ai.TokenUsage
-	if result.UsageMetadata != nil {
-		tokens = ai.TokenUsage{
-			PromptTokens:     result.UsageMetadata.PromptTokenCount,
-			CompletionTokens: result.UsageMetadata.CandidatesTokenCount,
-			TotalTokens:      result.UsageMetadata.TotalTokenCount,
-		}
-	}
+	tokens := normalizeGeminiUsage(result.UsageMetadata)
 
 	var textParts []string
 	for _, part := range result.Candidates[0].Content.Parts {
@@ -179,6 +224,8 @@ func (p *GeminiProvider) ChatStream(ctx context.Context, req ai.ChatRequest, cal
 	}
 	defer respBody.Close()
 
+	var streamUsage *ai.TokenUsage
+	truncated := false
 	scanner := bufio.NewScanner(respBody)
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -199,10 +246,24 @@ func (p *GeminiProvider) ChatStream(ctx context.Context, req ai.ChatRequest, cal
 				}
 			}
 		}
+		if len(chunk.Candidates) > 0 && chunk.Candidates[0].FinishReason == "MAX_TOKENS" {
+			truncated = true
+		}
+		if chunk.UsageMetadata != nil {
+			usage := normalizeGeminiUsage(chunk.UsageMetadata)
+			streamUsage = &usage
+		}
 	}
 
-	callback(ai.StreamChunk{Done: true})
-	return scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	if truncated && req.ReportOutputLimit {
+		callback(ai.StreamChunk{Usage: streamUsage})
+		return &ai.OutputLimitError{Message: "Gemini response incomplete: finishReason=MAX_TOKENS"}
+	}
+	callback(ai.StreamChunk{Done: true, Usage: streamUsage})
+	return nil
 }
 
 func (p *GeminiProvider) buildRequest(req ai.ChatRequest) geminiRequest {
@@ -228,7 +289,7 @@ func (p *GeminiProvider) buildRequest(req ai.ChatRequest) geminiRequest {
 		var parts []geminiPart
 		text := m.Content
 		if text == "" && len(m.Images) > 0 {
-			text = "请描述和分析这张图片。" // 同样避免 Gemini 认为意图不明确
+			text = providerImageFallbackPrompt(req.ImageFallbackPrompt) // 同样避免 Gemini 认为意图不明确
 		}
 		if text != "" {
 			parts = append(parts, geminiPart{Text: text})
@@ -251,24 +312,33 @@ func (p *GeminiProvider) buildRequest(req ai.ChatRequest) geminiRequest {
 		})
 	}
 
+	genCfg := geminiGenConfig{
+		Temperature:     temperature,
+		MaxOutputTokens: p.config.MaxTokens,
+	}
+	if req.MaxTokens > 0 {
+		genCfg.MaxOutputTokens = req.MaxTokens
+	}
+	p.applyThinkingToGenConfig(&genCfg)
+
 	return geminiRequest{
 		Contents:          contents,
 		SystemInstruction: systemInstruction,
-		GenerationConfig: geminiGenConfig{
-			Temperature:     temperature,
-		},
+		GenerationConfig:  genCfg,
 	}
 }
 
 func (p *GeminiProvider) doRequest(ctx context.Context, url string, body interface{}) (io.ReadCloser, error) {
 	jsonBody, err := json.Marshal(body)
 	if err != nil {
-		return nil, fmt.Errorf("序列化请求失败: %w", err)
+		return nil, fmt.Errorf("serialize request failed: %w", err)
 	}
 
+	requestLog := logAIUpstreamRequestStart(p.Name(), http.MethodPost, url, body)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(jsonBody))
 	if err != nil {
-		return nil, fmt.Errorf("创建 HTTP 请求失败: %w", err)
+		logAIUpstreamRequestFinish(requestLog, 0, err)
+		return nil, fmt.Errorf("create HTTP request failed: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
@@ -280,14 +350,17 @@ func (p *GeminiProvider) doRequest(ctx context.Context, url string, body interfa
 
 	resp, err := p.client.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("发送请求到 Gemini 失败: %w", err)
+		logAIUpstreamRequestFinish(requestLog, 0, err)
+		return nil, fmt.Errorf("request to Gemini failed: %w", err)
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		defer resp.Body.Close()
-		bodyBytes, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("Gemini API 返回错误 (HTTP %d): %s", resp.StatusCode, string(bodyBytes))
+		statusErr := fmt.Errorf("Gemini API returned error (HTTP %d): %s", resp.StatusCode, readProviderErrorBody(resp.Body, resp.ContentLength))
+		logAIUpstreamRequestFinish(requestLog, resp.StatusCode, statusErr)
+		return nil, statusErr
 	}
 
+	logAIUpstreamRequestFinish(requestLog, resp.StatusCode, nil)
 	return resp.Body, nil
 }

@@ -1,21 +1,35 @@
 import type { ConnectionConfig, SavedConnection } from '../types';
+import { t } from '../i18n';
 
-export type ConnectionImportKind = 'app-managed-package' | 'encrypted-package' | 'legacy-json' | 'invalid';
+export type ConnectionImportSource = 'all' | 'gonavi' | 'navicat' | 'dbeaver' | 'datagrip' | 'workbench' | 'excel';
+export type ConnectionExportFormat = 'package' | 'excel';
+export type ConnectionImportKind =
+  | 'app-managed-package'
+  | 'encrypted-package'
+  | 'legacy-json'
+  | 'mysql-workbench-xml'
+  | 'navicat-ncx'
+  | 'dbeaver-json'
+  | 'datagrip-xml'
+  | 'invalid';
 export type ConnectionPackageDialogSnapshot = {
   open: boolean;
   mode: 'export' | 'import';
+  exportFormat?: ConnectionExportFormat;
   includeSecrets: boolean;
   useFilePassword: boolean;
   password: string;
   error: string;
   confirmLoading: boolean;
+  // 导出时必选；导入弹窗可为空数组。始终为 string[]，避免 setState 类型不兼容。
+  selectedConnectionIds: string[];
 };
-export type ConnectionPackageDialogUpdater = (
-  current: ConnectionPackageDialogSnapshot,
-) => ConnectionPackageDialogSnapshot;
+export type ConnectionPackageDialogUpdater<T extends ConnectionPackageDialogSnapshot = ConnectionPackageDialogSnapshot> = (
+  current: T,
+) => T;
 
-export type ConnectionPackageExportResult =
-  | { kind: 'canceled'; nextDialog: ConnectionPackageDialogUpdater }
+export type ConnectionPackageExportResult<T extends ConnectionPackageDialogSnapshot = ConnectionPackageDialogSnapshot> =
+  | { kind: 'canceled'; nextDialog: ConnectionPackageDialogUpdater<T> }
   | { kind: 'succeeded' }
   | { kind: 'failed'; error: string };
 
@@ -25,8 +39,12 @@ const CONNECTION_PACKAGE_KIND = 'gonavi_connection_package';
 const CONNECTION_PACKAGE_SCHEMA_VERSION_V2 = 2;
 const CONNECTION_PACKAGE_PROTECTION_APP_MANAGED = 1;
 const CONNECTION_PACKAGE_PROTECTION_FILE_PASSWORD = 2;
-const CANCELED_MESSAGE = '已取消';
-const CONNECTION_PACKAGE_PASSWORD_REQUIRED_MESSAGE = '恢复包密码不能为空';
+export const BACKEND_CANCELLED_MESSAGE = '已取消';
+const CONNECTION_PACKAGE_PASSWORD_REQUIRED_MESSAGE = t(
+  'file.backend.error.connection_package_password_required',
+  undefined,
+  'zh-CN',
+);
 
 const isJsonObject = (value: unknown): value is JsonObject => (
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -105,7 +123,50 @@ const parseConnectionImportRaw = (raw: unknown): unknown => {
   }
 };
 
+const isMySQLWorkbenchXML = (raw: string): boolean => (
+  raw.includes('<data') && raw.includes('grt_format') && raw.includes('db.mgmt.Connection')
+);
+
+const isDataGripXML = (raw: string): boolean => (
+  raw.includes('<data-source')
+  && (raw.includes('<jdbc-url>') || raw.includes('DataSourceManagerImpl'))
+);
+
+const isNavicatNCX = (raw: string): boolean => (
+  raw.includes('<Connection')
+  && raw.includes('ConnType=')
+  && raw.includes('ConnectionName=')
+);
+
+const isDBeaverDataSourcesObject = (value: unknown): boolean => {
+  if (!isJsonObject(value) || !isJsonObject(value.connections)) {
+    return false;
+  }
+  const entries = Object.values(value.connections);
+  if (entries.length === 0) {
+    return false;
+  }
+  return entries.some((entry) => (
+    isJsonObject(entry)
+    && (
+      typeof entry.provider === 'string'
+      || typeof entry.driver === 'string'
+      || (isJsonObject(entry.configuration) && (typeof entry.configuration.url === 'string' || typeof entry.configuration.host === 'string'))
+    )
+  ));
+};
+
 export const detectConnectionImportKind = (raw: unknown): ConnectionImportKind => {
+  if (typeof raw === 'string' && isDataGripXML(raw)) {
+    return 'datagrip-xml';
+  }
+  if (typeof raw === 'string' && isMySQLWorkbenchXML(raw)) {
+    return 'mysql-workbench-xml';
+  }
+  if (typeof raw === 'string' && isNavicatNCX(raw)) {
+    return 'navicat-ncx';
+  }
+
   const parsed = parseConnectionImportRaw(raw);
 
   if (isConnectionPackageV2AppManagedEnvelope(parsed)) {
@@ -120,6 +181,10 @@ export const detectConnectionImportKind = (raw: unknown): ConnectionImportKind =
     return 'invalid';
   }
 
+  if (isDBeaverDataSourcesObject(parsed)) {
+    return 'dbeaver-json';
+  }
+
   if (Array.isArray(parsed) && parsed.every((item) => isLegacyConnectionItem(item))) {
     return 'legacy-json';
   }
@@ -129,6 +194,31 @@ export const detectConnectionImportKind = (raw: unknown): ConnectionImportKind =
   }
 
   return 'invalid';
+};
+
+/**
+ * ImportConfigFile 统一入口对 .xlsx 直接完成后端导入，并以
+ * { gonaviExcelImport: true, result } 信封返回结果；文本格式仍返回原始内容。
+ * 这里解出 Excel 导入结果，非信封返回 null。
+ */
+export const parseConnectionsExcelImportEnvelope = (raw: string): unknown | null => {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed.startsWith('{')) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (
+      parsed
+      && typeof parsed === 'object'
+      && (parsed as { gonaviExcelImport?: unknown }).gonaviExcelImport === true
+    ) {
+      return (parsed as { result?: unknown }).result ?? null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
 };
 
 export const normalizeConnectionPackagePassword = (value: string): string => value.trim();
@@ -147,16 +237,28 @@ export const isConnectionPackagePasswordRequiredError = (value: unknown): boolea
     && value.message.trim() === CONNECTION_PACKAGE_PASSWORD_REQUIRED_MESSAGE;
 };
 
-export const isConnectionPackageExportCanceled = (result: unknown): boolean => (
+export const isBackendCancelledResult = (result: unknown): boolean => (
   isJsonObject(result)
   && result.success === false
-  && result.message === CANCELED_MESSAGE
+  && result.message === BACKEND_CANCELLED_MESSAGE
 );
 
-export const resolveConnectionPackageExportResult = (
-  _currentDialog: ConnectionPackageDialogSnapshot,
+export const isConnectionPackageExportCanceled = (result: unknown): boolean => (
+  isBackendCancelledResult(result)
+);
+
+const formatConnectionPackageExportFailure = (detail?: string): string => {
+  const normalizedDetail = String(detail || '').trim();
+  if (!normalizedDetail) {
+    return t('app.connection_package.message.export_failed');
+  }
+  return `${t('app.connection_package.message.export_failed')}: ${normalizedDetail}`;
+};
+
+export const resolveConnectionPackageExportResult = <T extends ConnectionPackageDialogSnapshot>(
+  _currentDialog: T,
   result: unknown,
-): ConnectionPackageExportResult => {
+): ConnectionPackageExportResult<T> => {
   if (isConnectionPackageExportCanceled(result)) {
     return {
       kind: 'canceled',
@@ -175,8 +277,8 @@ export const resolveConnectionPackageExportResult = (
   return {
     kind: 'failed',
     error: isJsonObject(result) && typeof result.message === 'string' && result.message.trim()
-      ? result.message
-      : '导出失败',
+      ? formatConnectionPackageExportFailure(result.message)
+      : formatConnectionPackageExportFailure(),
   };
 };
 
